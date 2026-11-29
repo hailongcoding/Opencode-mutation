@@ -958,10 +958,10 @@ def _build_ui_snapshot(window: str = "", max_items: int = 120) -> dict:
                     # them instead of reporting "no such element".
                     if kind not in {"ListItem", "TreeItem", "DataItem"}:
                         continue
-                if not label and kind not in _INTERACTIVE:
+                automation_id = _automation_id(control)
+                if not label and not automation_id and kind not in _INTERACTIVE:
                     continue
                 eid = f"e{len(rows) + 1}"
-                automation_id = _automation_id(control)
                 items[eid] = {
                     "id": eid,
                     "control": control,
@@ -2026,8 +2026,12 @@ def scroll(
         ok, message = _focus_item_window(item)
         if not ok:
             return f"failed: {message}"
-        container = _item_container(item)
-        pattern = _scroll_pattern(container) if container is not None else None
+        # A scrollable pane passed directly is its own container; for a row in a
+        # list/tree/table, fall back to the nearest scrolling ancestor.
+        pattern = _scroll_pattern(item["control"])
+        if pattern is None:
+            container = _item_container(item)
+            pattern = _scroll_pattern(container) if container is not None else None
         if pattern is not None:
             try:
                 if horizontal:
@@ -2222,6 +2226,10 @@ def clipboard(action: str = "get", text: str = "") -> str:
     action = (action or "get").strip().lower()
     if _read_only() and action != "get":
         return _read_only_block()
+    # clipboard is in the read-only allowlist so "get" keeps working while
+    # paused, but set/paste are actions and must respect pause.
+    if _PAUSED and action != "get":
+        return _paused_block()
     if action == "get":
         try:
             value = _clipboard_get()
@@ -2943,10 +2951,56 @@ def get_element_state(target: str, window: str = "") -> str:
     return json.dumps(state, indent=2, ensure_ascii=False)
 
 
+def _tree_node_text(node) -> str:
+    try:
+        return (node.window_text() or "").strip()
+    except Exception:
+        return ""
+
+
+def _select_tree_item(tree, value: str) -> str:
+    """Expand a TreeView breadth-first and select the matching node.
+
+    UIA does not expose children of a collapsed WinForms TreeNode, so a plain
+    descendants() search never sees them. Expanding as we walk makes
+    select_element work for trees without knowing the exact item path.
+    """
+    needle = value.casefold()
+    try:
+        queue = list(tree.roots())
+    except Exception:
+        return ""
+    seen = 0
+    while queue and seen < 200:
+        node = queue.pop(0)
+        seen += 1
+        text = _tree_node_text(node)
+        label = text.casefold()
+        if label == needle or (label and needle in label):
+            for method_name in ("select", "click_input"):
+                method = getattr(node, method_name, None)
+                if not callable(method):
+                    continue
+                try:
+                    method()
+                    return f"tree node {text!r} via {method_name}"
+                except Exception:
+                    continue
+        try:
+            node.expand()
+        except Exception:
+            pass
+        try:
+            queue.extend(node.children())
+        except Exception:
+            continue
+    return ""
+
+
 @mcp.tool()
 @_safe
 def select_element(target: str, item_text: str, window: str = "") -> str:
-    """Choose an item in a combo box, list, tree or option group by text.
+    """Choose an item in a combo box, list, tree, tab strip or option group by text.
 
     One call instead of click → expand → find → click. Tries the control's
     select() API, expands the control and searches its items/popups, then falls
@@ -2956,7 +3010,19 @@ def select_element(target: str, item_text: str, window: str = "") -> str:
     if not value:
         return "item_text must not be empty"
     container, error = _resolve_element(
-        target, window, ("ComboBox", "List", "Tree", "ListItem", "MenuItem", "RadioButton")
+        target,
+        window,
+        (
+            "ComboBox",
+            "List",
+            "Tree",
+            "Tab",
+            "ListItem",
+            "TreeItem",
+            "TabItem",
+            "MenuItem",
+            "RadioButton",
+        ),
     )
     if container is None:
         return f"failed: {error}"
@@ -2964,7 +3030,7 @@ def select_element(target: str, item_text: str, window: str = "") -> str:
     used = ""
 
     # A ListItem/MenuItem passed directly is the item: just activate it.
-    if container["type"] in {"ListItem", "MenuItem", "RadioButton", "TreeItem"}:
+    if container["type"] in {"ListItem", "MenuItem", "RadioButton", "TreeItem", "TabItem"}:
         for method_name in ("select", "invoke", "click_input"):
             method = getattr(control, method_name, None)
             if not callable(method):
@@ -2990,6 +3056,10 @@ def select_element(target: str, item_text: str, window: str = "") -> str:
         except Exception:
             used = ""
 
+    # Trees need their collapsed nodes expanded before descendants are visible.
+    if not used and container["type"] == "Tree":
+        used = _select_tree_item(control, value)
+
     if not used:
         for method_name in ("expand", "click_input"):
             method = getattr(control, method_name, None)
@@ -3007,7 +3077,7 @@ def select_element(target: str, item_text: str, window: str = "") -> str:
         try:
             for child in control.descendants():
                 kind = child.element_info.control_type or ""
-                if kind not in {"ListItem", "MenuItem", "TreeItem", "RadioButton", "CheckBox"}:
+                if kind not in {"ListItem", "MenuItem", "TreeItem", "TabItem", "RadioButton", "CheckBox"}:
                     continue
                 name = (child.window_text() or "").strip()
                 label = name.casefold()
@@ -3298,11 +3368,37 @@ def menu(path: str, window: str = "") -> str:
     the accessibility tree.
     """
     segments = [part.strip() for part in re.split(r"\s*(?:>|->|\|)\s*", path or "") if part.strip()]
-    if len(segments) < 2:
-        return "path must look like \"File > Save As\" (at least two segments)"
+    if not segments:
+        return "path must not be empty"
     target = _pick_window(window)
     if not target:
         return f"failed: no visible window title contains {window!r}"
+
+    # A single segment targets an already-open popup menu (usually a context
+    # menu). Do not focus the main window first: that would dismiss the popup.
+    if len(segments) == 1:
+        control = _find_menu_item(segments[0], target["hwnd"])
+        if control is None:
+            return (
+                f"failed: no open menu item {segments[0]!r} in {target['title']!r}; "
+                "open the menu first (for example with click_element button='right')"
+            )
+        used = ""
+        for method_name in ("invoke", "click_input", "select"):
+            method = getattr(control, method_name, None)
+            if not callable(method):
+                continue
+            try:
+                method()
+                used = method_name
+                break
+            except Exception:
+                continue
+        if not used:
+            return f"failed: found {segments[0]!r} but could not activate it"
+        time.sleep(0.25)
+        return f"menu: {segments[0]} (activated in {target['title']!r})"
+
     ok, message = _focus_hwnd(
         target["hwnd"], target["title"], target["offscreen"], target["minimized"]
     )
@@ -3403,6 +3499,137 @@ def _file_dialog_score(result: dict) -> tuple[int, dict | None, dict | None]:
     return score, file_edit, confirm
 
 
+def _press_dialog_button(result: dict, button: dict) -> str:
+    """Press a dialog button and verify the dialog actually closed.
+
+    Legacy providers sometimes accept Invoke/ClickInput without the modal loop
+    reacting (seen with the old Browse For Folder dialog), so verify and fall
+    back to a focused physical click, then Enter.
+    """
+    title = result.get("window", "")
+    control = button["control"]
+    invoked = ""
+    for method_name in ("invoke", "click_input"):
+        method = getattr(control, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            method()
+            invoked = method_name
+            break
+        except Exception:
+            continue
+    if not invoked:
+        return ""
+    time.sleep(0.5)
+    if not _pick_window(title):
+        return invoked
+    ok, _ = _focus_item_window(button)
+    if ok:
+        try:
+            x, y = _element_center(button)
+            pyautogui.click(x, y)
+            time.sleep(0.4)
+            invoked += " + physical click"
+        except Exception:
+            pass
+    if not _pick_window(title):
+        return invoked
+    try:
+        _focus_item_window(button)
+        pyautogui.press("enter")
+        time.sleep(0.3)
+        invoked += " + enter"
+    except Exception:
+        pass
+    return invoked
+
+
+def _select_folder_in_tree(result: dict, path: str) -> str:
+    """Select a folder in a legacy Browse For Folder tree by walking its path.
+
+    The old WinForms FolderBrowserDialog (and SHBrowseForFolder) has no file-name
+    edit: it exposes a Desktop-rooted tree. Prefer the user-profile path, then the
+    drive path under Desktop > This PC, and only then fall back to a leaf match.
+    """
+    tree_item = next(
+        (
+            item
+            for item in result.get("items", {}).values()
+            if item["type"] == "Tree" and item["rect"][2] > 0
+        ),
+        None,
+    )
+    if tree_item is None:
+        return ""
+    tree = tree_item["control"]
+    target = os.path.normpath(os.path.abspath(path))
+    profile = os.path.normpath(os.path.expanduser("~"))
+    candidates: list[list[str]] = []
+    try:
+        if os.path.commonpath([profile, target]) == profile:
+            rel = os.path.relpath(target, profile)
+            parts = [] if rel == "." else rel.split(os.sep)
+            candidates.append(["Desktop", os.path.basename(profile)] + parts)
+    except ValueError:
+        pass
+    drive, tail = os.path.splitdrive(target)
+    parts = [part for part in tail.split(os.sep) if part]
+    if drive:
+        drive_node = ""
+        try:
+            root = tree.roots()[0]
+            try:
+                root.expand()
+            except Exception:
+                pass
+            for node in root.children():
+                if node.window_text().strip().lower() == "this pc":
+                    try:
+                        node.expand()
+                    except Exception:
+                        pass
+                    for child in node.children():
+                        name = child.window_text()
+                        if drive.rstrip("\\").lower() in name.lower():
+                            drive_node = name
+                            break
+                    break
+        except Exception:
+            pass
+        if drive_node:
+            candidates.append(["Desktop", "This PC", drive_node] + parts)
+        candidates.append(["Desktop", "This PC"] + parts)
+        candidates.append(["Desktop"] + parts)
+    if parts:
+        candidates.append(["Desktop"] + parts)
+
+    seen: set[tuple[str, ...]] = set()
+    for candidate in candidates:
+        key = tuple(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            node = tree.get_item(list(candidate), exact=True)
+            node.select()
+            return "tree path " + " > ".join(candidate)
+        except Exception:
+            continue
+
+    # Last resort: the leaf name anywhere in the tree. Less precise, but still
+    # better than failing when the dialog uses shell display names we cannot map.
+    leaf = parts[-1] if parts else os.path.basename(target)
+    try:
+        for node in tree.descendants(control_type="TreeItem"):
+            if node.window_text().strip().casefold() == leaf.casefold():
+                node.select()
+                return f"tree item {leaf!r}"
+    except Exception:
+        pass
+    return ""
+
+
 @mcp.tool()
 @_safe
 def file_dialog(
@@ -3463,46 +3690,46 @@ def file_dialog(
         )
 
     result, file_edit, confirm_button = chosen
-    if file_edit is None:
-        return f"failed: no file-name edit in {result['window']!r}"
     value = path.strip().strip('"')
-    used = ""
-    try:
-        file_edit["control"].set_edit_text(value)
-        used = "ValuePattern"
-    except Exception:
-        ok, message = _focus_item_window(file_edit)
-        if not ok:
-            return f"failed: {message}"
-        visible, note = _ensure_element_visible(file_edit)
-        if not visible:
-            return f"failed: {note}"
-        x, y = _element_center(file_edit)
-        pyautogui.click(x, y)
-        time.sleep(0.1)
-        pyautogui.hotkey("ctrl", "a")
-        time.sleep(0.05)
-        _type_text_impl(value, False)
-        used = "click + typing"
+    if file_edit is None:
+        # The legacy Browse For Folder dialog has no file-name edit at all: its
+        # Desktop-rooted tree is the only way to choose a folder.
+        if action != "select_folder":
+            return f"failed: no file-name edit in {result['window']!r}"
+        used = _select_folder_in_tree(result, value)
+        if not used:
+            return (
+                f"failed: no file-name edit and no matching folder in the tree "
+                f"of {result['window']!r}"
+            )
+    else:
+        used = ""
+        try:
+            file_edit["control"].set_edit_text(value)
+            used = "ValuePattern"
+        except Exception:
+            ok, message = _focus_item_window(file_edit)
+            if not ok:
+                return f"failed: {message}"
+            visible, note = _ensure_element_visible(file_edit)
+            if not visible:
+                return f"failed: {note}"
+            x, y = _element_center(file_edit)
+            pyautogui.click(x, y)
+            time.sleep(0.1)
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.05)
+            _type_text_impl(value, False)
+            used = "click + typing"
     time.sleep(0.2)
     if not confirm:
         return (
-            f"filled {result['window']!r} file name with {value!r} via {used} "
+            f"filled {result['window']!r} with {value!r} via {used} "
             "(not confirmed)"
         )
 
     if confirm_button is not None:
-        invoked = ""
-        for method_name in ("invoke", "click_input"):
-            method = getattr(confirm_button["control"], method_name, None)
-            if not callable(method):
-                continue
-            try:
-                method()
-                invoked = method_name
-                break
-            except Exception:
-                continue
+        invoked = _press_dialog_button(result, confirm_button)
         if not invoked:
             return f"failed: could not press {confirm_button['name']!r}"
     else:

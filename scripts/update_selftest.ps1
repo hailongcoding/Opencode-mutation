@@ -4,6 +4,7 @@
 #   * a clean checkout strictly behind origin is fast-forwarded
 #   * .runtime user data survives the update
 #   * a dirty checkout is never overwritten
+#   * a diverged checkout (local commits) is never merged or reset
 #   * -NoUpdate skips the check
 $ErrorActionPreference = "Stop"
 
@@ -86,6 +87,8 @@ try {
     Commit-And-Push $seed "v1"
 
     Invoke-Git $base @("clone", $origin, $work) | Out-Null
+    Invoke-Git $work @("config", "user.email", "selftest@example.invalid") | Out-Null
+    Invoke-Git $work @("config", "user.name", "Update Selftest") | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $work ".runtime") -Force | Out-Null
     Set-Content -Path (Join-Path $work ".runtime\userdata.txt") -Value "keep me" -Encoding ascii
 
@@ -125,6 +128,23 @@ try {
     Update-LauncherRepo
     $afterSkip = (Invoke-Git $work @("rev-parse", "HEAD")).Trim()
     Check "-NoUpdate leaves HEAD alone" ($beforeSkip -eq $afterSkip)
+
+    # A clean checkout with local commits is diverged, not behind. The launcher
+    # must not merge or reset it even when origin moved on.
+    $noUpdateMode = $false
+    Set-Content -Path (Join-Path $work "local-only.txt") -Value "local work" -Encoding ascii
+    Invoke-Git $work @("add", "local-only.txt") | Out-Null
+    Invoke-Git $work @("commit", "-m", "local work") | Out-Null
+    Set-Content -Path (Join-Path $seed "tracked.txt") -Value "v5" -Encoding ascii
+    Commit-And-Push $seed "v5"
+    $divergedHead = (Invoke-Git $work @("rev-parse", "HEAD")).Trim()
+    Update-LauncherRepo
+    $afterDivergedHead = (Invoke-Git $work @("rev-parse", "HEAD")).Trim()
+    Check "diverged checkout not moved" ($divergedHead -eq $afterDivergedHead)
+    Check "diverged local file preserved" (
+        (Test-Path (Join-Path $work "local-only.txt")) -and
+        ((Get-Content (Join-Path $work "local-only.txt") -Raw).Trim() -eq "local work")
+    )
 }
 catch {
     Write-Host "  [!!] unexpected: $($_.Exception.Message)"

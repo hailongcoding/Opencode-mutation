@@ -98,16 +98,12 @@ cd C:\Users\Admin\projects\demo
 
 ### Startup warning
 
-Once the runtime is ready and just before OpenCode starts, the launcher shows a
+Once the runtime is ready and just before OpenCode starts, the launcher prints a
 short banner explaining what is about to be attached: full desktop control, or
-read-only inspection. It then counts down for **four seconds**; press any key to
-start OpenCode immediately. The banner names the project folder, the
-**Ctrl+Alt+F12** pause hotkey and the audit log, so the last thing on screen
-before the session opens is the scope of the grant.
-
-Scripted launches never wait: if input is redirected or the session is not
-interactive, the countdown is skipped. Pair mode does not launch OpenCode locally
-and is unaffected.
+read-only inspection. It does **not** wait or require a keypress, so the launch
+stays fast. The banner names the project folder, the **Ctrl+Alt+F12** pause
+hotkey and the audit log, so the last thing on screen before the session opens
+is the scope of the grant. OpenCode starts immediately after it.
 
 ### Launcher updates
 

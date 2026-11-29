@@ -23,7 +23,7 @@ function Set-State {
 $form = New-Object Windows.Forms.Form
 $form.Text = $Title
 $form.Name = "TestForm"
-$form.ClientSize = New-Object Drawing.Size(780, 500)
+$form.ClientSize = New-Object Drawing.Size(900, 620)
 $form.StartPosition = "Manual"
 $form.Location = New-Object Drawing.Point(80, 80)
 $form.TopMost = $true
@@ -35,7 +35,14 @@ $fileMenu.Name = "FileMenu"
 $testAction = New-Object Windows.Forms.ToolStripMenuItem("Test Action")
 $testAction.Name = "TestAction"
 $testAction.Add_Click({ Set-State "menu-clicked" })
+$subMenu = New-Object Windows.Forms.ToolStripMenuItem("Test Submenu")
+$subMenu.Name = "TestSubmenu"
+$deepAction = New-Object Windows.Forms.ToolStripMenuItem("Deep Action")
+$deepAction.Name = "DeepAction"
+$deepAction.Add_Click({ Set-State "deep-menu-clicked" })
+[void]$subMenu.DropDownItems.Add($deepAction)
 [void]$fileMenu.DropDownItems.Add($testAction)
+[void]$fileMenu.DropDownItems.Add($subMenu)
 [void]$menu.Items.Add($fileMenu)
 $form.MainMenuStrip = $menu
 $form.Controls.Add($menu)
@@ -143,11 +150,113 @@ $openButton.Add_Click({
 })
 $form.Controls.Add($openButton)
 
+$saveButton = New-Object Windows.Forms.Button
+$saveButton.Name = "SaveDialog"
+$saveButton.Text = "Save Dialog"
+$saveButton.Location = New-Object Drawing.Point(270, 350)
+$saveButton.Width = 110
+$saveButton.Add_Click({
+    $dialog = New-Object Windows.Forms.SaveFileDialog
+    $dialog.Title = "Computer-use save dialog"
+    $dialog.CheckFileExists = $false
+    $dialog.CheckPathExists = $false
+    $dialog.InitialDirectory = [IO.Path]::GetTempPath()
+    $dialog.FileName = "selftest-save.txt"
+    if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) {
+        Set-State ("save:" + $dialog.FileName)
+    }
+})
+$form.Controls.Add($saveButton)
+
+$folderButton = New-Object Windows.Forms.Button
+$folderButton.Name = "FolderDialog"
+$folderButton.Text = "Folder Dialog"
+$folderButton.Location = New-Object Drawing.Point(270, 385)
+$folderButton.Width = 110
+$folderButton.Add_Click({
+    $dialog = New-Object Windows.Forms.FolderBrowserDialog
+    $dialog.Description = "Computer-use folder dialog"
+    $dialog.SelectedPath = [IO.Path]::GetTempPath()
+    if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) {
+        Set-State ("folder:" + $dialog.SelectedPath)
+    }
+})
+$form.Controls.Add($folderButton)
+
+$disabled = New-Object Windows.Forms.Button
+$disabled.Name = "DisabledButton"
+$disabled.Text = "Disabled"
+$disabled.Location = New-Object Drawing.Point(270, 420)
+$disabled.Width = 110
+$disabled.Enabled = $false
+$form.Controls.Add($disabled)
+
+$tree = New-Object Windows.Forms.TreeView
+$tree.Name = "TestTree"
+$tree.Location = New-Object Drawing.Point(270, 180)
+$tree.Size = New-Object Drawing.Size(120, 160)
+$root = $tree.Nodes.Add("Root")
+[void]$root.Nodes.Add("Child One")
+[void]$root.Nodes.Add("Child Two")
+$tree.Add_AfterSelect({ Set-State ("tree:" + $tree.SelectedNode.Text) })
+$tree.Add_AfterExpand({ Set-State ("expanded:" + $tree.SelectedNode.Text) })
+$form.Controls.Add($tree)
+
+$hpanel = New-Object Windows.Forms.Panel
+$hpanel.Name = "TestHScroll"
+$hpanel.Location = New-Object Drawing.Point(400, 370)
+$hpanel.Size = New-Object Drawing.Size(350, 100)
+$hpanel.AutoScroll = $true
+$wide = New-Object Windows.Forms.Label
+$wide.Name = "WideLabel"
+$wide.Text = "wide content " * 30
+$wide.AutoSize = $true
+$wide.Location = New-Object Drawing.Point(0, 0)
+$hpanel.Controls.Add($wide)
+$form.Controls.Add($hpanel)
+
+$tabs = New-Object Windows.Forms.TabControl
+$tabs.Name = "TestTabs"
+$tabs.Location = New-Object Drawing.Point(20, 455)
+$tabs.Size = New-Object Drawing.Size(350, 120)
+$tabOne = New-Object Windows.Forms.TabPage
+$tabOne.Name = "TabOne"
+$tabOne.Text = "Tab One"
+$tabOneLabel = New-Object Windows.Forms.Label
+$tabOneLabel.Text = "First tab"
+$tabOneLabel.AutoSize = $true
+$tabOneLabel.Location = New-Object Drawing.Point(10, 10)
+$tabOne.Controls.Add($tabOneLabel)
+$tabTwo = New-Object Windows.Forms.TabPage
+$tabTwo.Name = "TabTwo"
+$tabTwo.Text = "Tab Two"
+$tabTwoLabel = New-Object Windows.Forms.Label
+$tabTwoLabel.Text = "Second tab"
+$tabTwoLabel.AutoSize = $true
+$tabTwoLabel.Location = New-Object Drawing.Point(10, 10)
+$tabTwo.Controls.Add($tabTwoLabel)
+[void]$tabs.TabPages.Add($tabOne)
+[void]$tabs.TabPages.Add($tabTwo)
+$tabs.Add_SelectedIndexChanged({ Set-State ("tab:" + $tabs.SelectedTab.Text) })
+$form.Controls.Add($tabs)
+
+$context = New-Object Windows.Forms.ContextMenuStrip
+$context.Name = "TestContext"
+$contextOne = New-Object Windows.Forms.ToolStripMenuItem("Context One")
+$contextOne.Name = "ContextOne"
+$contextOne.Add_Click({ Set-State "context-one" })
+$contextTwo = New-Object Windows.Forms.ToolStripMenuItem("Context Two")
+$contextTwo.Name = "ContextTwo"
+$contextTwo.Add_Click({ Set-State "context-two" })
+[void]$context.Items.Add($contextOne)
+[void]$context.Items.Add($contextTwo)
+$list.ContextMenuStrip = $context
+
 $ticker = New-Object Windows.Forms.Label
 $ticker.Name = "TickerLabel"
 $ticker.Text = "tick 0"
 $ticker.AutoSize = $true
-$ticker.Location = New-Object Drawing.Point(300, 345)
+$ticker.Location = New-Object Drawing.Point(400, 480)
 $form.Controls.Add($ticker)
 
 $script:ticks = 0
@@ -162,5 +271,16 @@ $timer.Add_Tick({
     }
 })
 $timer.Start()
+
+$stopButton = New-Object Windows.Forms.Button
+$stopButton.Name = "StopTicker"
+$stopButton.Text = "Stop Ticker"
+$stopButton.Location = New-Object Drawing.Point(760, 370)
+$stopButton.Width = 110
+$stopButton.Add_Click({
+    $timer.Stop()
+    Set-State "ticker-stopped"
+})
+$form.Controls.Add($stopButton)
 
 [void]$form.ShowDialog()

@@ -31,9 +31,8 @@
     automation at any time and releases held input. Every tool call is audited in
     .runtime\logs\actions.log with typed text redacted.
 
-    Immediately before OpenCode starts, the launcher shows a short warning and a
-    four-second countdown; any key starts OpenCode immediately. When input is
-    redirected, the countdown is skipped so scripted launches never block.
+    Immediately before OpenCode starts, the launcher prints a short warning
+    banner. It does not wait or require a keypress, so launch stays fast.
 
 .PARAMETER Reinstall
     Delete and rebuild .runtime\venv from scratch.
@@ -164,12 +163,10 @@ function Fail {
     exit 1
 }
 
-# Last thing shown before OpenCode takes over the console. The countdown gives
-# the human a few seconds to read what is about to be attached; any key skips it.
-# Redirected or non-interactive input never blocks a scripted launch.
+# Last thing shown before OpenCode takes over the console. The banner stays
+# visible in the scrollback, but it never waits: launch speed matters and the
+# warning does not need a keypress to be read.
 function Show-ComputerUseWarning {
-    param([int]$Seconds = 4)
-
     $rule = "  " + ("-" * 68)
     Write-Host ""
     Write-Host $rule -ForegroundColor DarkYellow
@@ -187,28 +184,6 @@ function Show-ComputerUseWarning {
     Write-Step "Pause automation: Ctrl+Alt+F12    Audit log: .runtime\logs\actions.log"
     Write-Step "Close OpenCode (or press Ctrl+C) to detach. Nothing stays enabled."
     Write-Host ""
-
-    if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
-        Write-Step "Non-interactive launch: skipping the warning countdown."
-        return
-    }
-
-    $remaining = [Math]::Max(1, $Seconds)
-    while ($remaining -gt 0) {
-        Write-Host ("`r  Starting OpenCode in {0}... (press any key to start now)" -f $remaining) -NoNewline -ForegroundColor Cyan
-        $tick = [DateTime]::UtcNow.AddSeconds(1)
-        while ([DateTime]::UtcNow -lt $tick) {
-            if ([Console]::KeyAvailable) {
-                $null = [Console]::ReadKey($true)
-                Write-Host ("`r" + (" " * 72) + "`r") -NoNewline
-                Write-Host "  Key pressed - starting OpenCode now." -ForegroundColor Cyan
-                return
-            }
-            Start-Sleep -Milliseconds 100
-        }
-        $remaining--
-    }
-    Write-Host ("`r" + (" " * 72) + "`r") -NoNewline
     Write-Host "  Starting OpenCode now." -ForegroundColor Cyan
 }
 
@@ -594,21 +569,60 @@ function New-Runtime {
 }
 
 function Install-Packages {
-    param([string[]]$Packages, [string]$Label)
+    param([string[]]$Packages, [string]$Label, [switch]$Reinstall)
     Write-Step $Label
     if ($script:Uv) {
-        Invoke-External { & $script:Uv pip install --python $script:VenvPy @Packages }
+        $extra = @()
+        if ($Reinstall) { $extra += "--reinstall" }
+        Invoke-External { & $script:Uv pip install --python $script:VenvPy @extra @Packages }
     } else {
-        Invoke-External { & $script:VenvPy -m pip install --disable-pip-version-check @Packages }
+        $extra = @()
+        if ($Reinstall) { $extra += @("--upgrade", "--force-reinstall") }
+        Invoke-External { & $script:VenvPy -m pip install --disable-pip-version-check @extra @Packages }
     }
     if ($script:LastExitCode -ne 0) { throw "Install failed: $($Packages -join ' ')" }
 }
 
 function Test-Runtime {
-    Invoke-External { & $script:VenvPy -c "import mcp.server.fastmcp, pyautogui, PIL, pywinauto" 2>$null }
-    return ($script:LastExitCode -eq 0)
+    # Capture the real import error: "checked 4 packages" can be true while a
+    # relocated venv, a blocked DLL or a missing VC++ runtime still breaks
+    # imports. Suppressing stderr here made that failure undiagnosable.
+    $stdout = [IO.Path]::GetTempFileName()
+    $stderr = [IO.Path]::GetTempFileName()
+    try {
+        $process = Start-Process -FilePath $script:VenvPy `
+            -ArgumentList @("-c", '"import mcp.server.fastmcp, pyautogui, PIL, pywinauto"') `
+            -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $text = ""
+        foreach ($file in @($stdout, $stderr)) {
+            try {
+                $text += (Get-Content -LiteralPath $file -Raw -ErrorAction SilentlyContinue)
+            } catch { }
+        }
+        $script:RuntimeImportError = $text.Trim()
+        return ($process.ExitCode -eq 0)
+    } catch {
+        $script:RuntimeImportError = $_.Exception.Message
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
+    }
 }
 
+function Show-RuntimeError {
+    if (-not $script:RuntimeImportError) { return }
+    Write-Host "  The import check reported:" -ForegroundColor DarkYellow
+    $script:RuntimeImportError -split "\r?\n" | Select-Object -First 12 | ForEach-Object {
+        Write-Host ("    " + $_) -ForegroundColor DarkGray
+    }
+    if ($script:RuntimeImportError -match "DLL load failed|specified module could not be found") {
+        Write-Warn "This usually means the Microsoft Visual C++ 2015-2022 x64 runtime is missing, or Windows blocked a DLL."
+        Write-Step "Install the VC++ redistributable (or unblock the folder) and run Computer-Use.cmd again."
+    }
+}
+
+$runtimePackages = @("mcp>=1.10,<2", "pyautogui", "pillow", "pywinauto")
 $runtimeUsable = $false
 if (Test-Path $script:VenvPy) {
     Invoke-External { & $script:VenvPy -c "import sys" 2>$null }
@@ -621,15 +635,24 @@ if (-not $runtimeUsable) {
         Remove-Item -Recurse -Force $script:Venv
     }
     New-Runtime
-    Install-Packages -Packages @("mcp>=1.10,<2", "pyautogui", "pillow", "pywinauto") -Label "Installing MCP server dependencies..."
+    Install-Packages -Packages $runtimePackages -Label "Installing MCP server dependencies..."
     if (-not (Test-Runtime)) {
+        Show-RuntimeError
         Fail "The isolated runtime cannot import mcp/pyautogui/Pillow/pywinauto."
     }
 } elseif (-not (Test-Runtime)) {
     Write-Warn "Runtime is incomplete; repairing base dependencies."
-    Install-Packages -Packages @("mcp>=1.10,<2", "pyautogui", "pillow", "pywinauto") -Label "Repairing MCP server dependencies..."
+    Show-RuntimeError
+    Install-Packages -Packages $runtimePackages -Label "Force-reinstalling MCP server dependencies..." -Reinstall
     if (-not (Test-Runtime)) {
-        Fail "The isolated runtime cannot import mcp/pyautogui/Pillow/pywinauto."
+        Write-Warn "The repair did not fix the imports; rebuilding the isolated runtime from scratch."
+        Remove-Item -Recurse -Force $script:Venv
+        New-Runtime
+        Install-Packages -Packages $runtimePackages -Label "Installing MCP server dependencies into the fresh runtime..." -Reinstall
+        if (-not (Test-Runtime)) {
+            Show-RuntimeError
+            Fail "The isolated runtime still cannot import mcp/pyautogui/Pillow/pywinauto after a clean rebuild."
+        }
     }
 }
 
