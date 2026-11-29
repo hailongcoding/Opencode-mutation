@@ -273,6 +273,15 @@ async def main() -> int:
             info, _ = await call(session, "screen_info")
             record("screen_info", "monitors(" in info, info[:90])
 
+            wait_started = time.monotonic()
+            waited, _ = await call(session, "wait", seconds=0.2)
+            wait_elapsed = time.monotonic() - wait_started
+            record(
+                "wait",
+                waited.startswith("waited 0.2s") and wait_elapsed >= 0.2,
+                f"{waited[:50]} ({wait_elapsed:.2f}s)",
+            )
+
             shot = await session.call_tool("screenshot", {"monitor": 0, "max_width": 640})
             kinds = [type(block).__name__ for block in shot.content]
             record("screenshot", "ImageContent" in kinds, str(kinds))
@@ -700,6 +709,21 @@ async def main() -> int:
                         "release_all restores input state",
                         lower_value.strip().endswith("'Ab'"),
                         lower_value[:60],
+                    )
+
+                    await call(session, "press_keys", keys="ctrl+a")
+                    held, _ = await call(
+                        session, "hold_key", keys="shift", seconds=0.2
+                    )
+                    await call(session, "press_keys", keys="c")
+                    held_value, _ = await call(
+                        session, "read_element", target="TestField", window=uia_title
+                    )
+                    record(
+                        "hold_key (shift, released)",
+                        held.startswith("held shift for 0.2s and released")
+                        and held_value.strip().endswith("'c'"),
+                        f"{held[:40]} / {held_value[:40]}",
                     )
 
                     paste_payload = f"paste-{uuid.uuid4().hex[:6]}"
