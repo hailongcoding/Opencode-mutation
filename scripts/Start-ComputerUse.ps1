@@ -12,7 +12,9 @@
       2. Finds uv the same way, then uses it to build .runtime\venv and install
          the native MCP dependencies.
       3. Starts the local computer-use MCP server as a child of OpenCode and
-         injects it through OPENCODE_CONFIG_CONTENT for this process only.
+         injects it through OPENCODE_CONFIG_CONTENT for this process only. It
+         also injects scripts\computer-use.instructions.md, so the model uses
+         the native computer tools before writing COM/RPA automation code.
 
     OpenCode is the only model in the loop: the tool surface is deterministic
     native automation (UI Automation, screen, mouse, keyboard), with no second
@@ -22,9 +24,11 @@
     location. When OpenCode exits, the ability is gone.
 
     On launch, a git checkout is checked against origin/main and fast-forwarded
-    only when it is clean and strictly behind. .runtime, vendor files and user
-    data are preserved; local commits and uncommitted edits are never
-    overwritten. Use -NoUpdate to skip the check.
+    only when it is clean and strictly behind. When an update is available, the
+    git fetch/pull output is streamed in a bordered console pane; on success the
+    launcher reports that the update is complete, clears the pane and continues.
+    .runtime, vendor files and user data are preserved; local commits and
+    uncommitted edits are never overwritten. Use -NoUpdate to skip the check.
 
     -ReadOnly (or --read-only) keeps the inspection tools but blocks every input,
     window and launch action inside the MCP server. Ctrl+Alt+F12 pauses
@@ -32,7 +36,9 @@
     .runtime\logs\actions.log with typed text redacted.
 
     Immediately before OpenCode starts, the launcher prints a short warning
-    banner. It does not wait or require a keypress, so launch stays fast.
+    banner and counts down for four seconds; any key starts OpenCode immediately.
+    Redirected or non-interactive input skips the countdown so scripted launches
+    never block.
 
 .PARAMETER Reinstall
     Delete and rebuild .runtime\venv from scratch.
@@ -53,6 +59,11 @@
     Skip the startup check for newer commits on GitHub. Auto-update only
     fast-forwards a clean checkout; local commits or uncommitted files are left
     alone.
+
+.PARAMETER PrintConfig
+    Print the session-only OpenCode configuration as JSON and exit without
+    launching OpenCode. The session token is redacted. Useful for checking that
+    the MCP server and the computer-use agent guide are injected.
 
 .EXAMPLE
     .\Computer-Use.cmd
@@ -83,6 +94,7 @@ param(
     [switch]$PrepareVendor,
     [switch]$ReadOnly,
     [switch]$NoUpdate,
+    [switch]$PrintConfig,
     # Everything else (including `pair` and `-Directory <path>`) is parsed here.
     # Keeping a typed positional -Directory parameter would swallow `pair`.
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -132,6 +144,7 @@ $script:Tools = Join-Path $script:Runtime "tools"
 $script:Venv = Join-Path $script:Runtime "venv"
 $script:VenvPy = Join-Path $script:Venv "Scripts\python.exe"
 $script:ServerScript = Join-Path $PSScriptRoot "computer_use_mcp.py"
+$script:InstructionsPath = Join-Path $PSScriptRoot "computer-use.instructions.md"
 $script:LogDir = Join-Path $script:Runtime "logs"
 # Pinned toolchain. There is intentionally no update command; change these only
 # when you are prepared to re-test the whole stack.
@@ -163,10 +176,18 @@ function Fail {
     exit 1
 }
 
-# Last thing shown before OpenCode takes over the console. The banner stays
-# visible in the scrollback, but it never waits: launch speed matters and the
-# warning does not need a keypress to be read.
+function Show-LauncherHeader {
+    Write-Host ""
+    Write-Host "  OpenCode + computer use (this session only)" -ForegroundColor Cyan
+    Write-Host "  ------------------------------------------" -ForegroundColor DarkCyan
+}
+
+# Last thing shown before OpenCode takes over the console. The countdown gives
+# the human a few seconds to read what is about to be attached; any key starts
+# immediately. Redirected or non-interactive input never blocks a scripted launch.
 function Show-ComputerUseWarning {
+    param([int]$Seconds = 4)
+
     $rule = "  " + ("-" * 68)
     Write-Host ""
     Write-Host $rule -ForegroundColor DarkYellow
@@ -184,63 +205,220 @@ function Show-ComputerUseWarning {
     Write-Step "Pause automation: Ctrl+Alt+F12    Audit log: .runtime\logs\actions.log"
     Write-Step "Close OpenCode (or press Ctrl+C) to detach. Nothing stays enabled."
     Write-Host ""
+
+    if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
+        Write-Step "Non-interactive launch: skipping the warning countdown."
+        Write-Host "  Starting OpenCode now." -ForegroundColor Cyan
+        return
+    }
+
+    $remaining = [Math]::Max(1, $Seconds)
+    while ($remaining -gt 0) {
+        Write-Host ("`r  Starting OpenCode in {0}... (press any key to start now)" -f $remaining) -NoNewline -ForegroundColor Cyan
+        $tick = [DateTime]::UtcNow.AddSeconds(1)
+        while ([DateTime]::UtcNow -lt $tick) {
+            if ([Console]::KeyAvailable) {
+                $null = [Console]::ReadKey($true)
+                Write-Host ("`r" + (" " * 72) + "`r") -NoNewline
+                Write-Host "  Key pressed - starting OpenCode now." -ForegroundColor Cyan
+                return
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        $remaining--
+    }
+    Write-Host ("`r" + (" " * 72) + "`r") -NoNewline
     Write-Host "  Starting OpenCode now." -ForegroundColor Cyan
+}
+
+# The auto-update runs in a bordered log pane so the user can watch the git
+# fetch/pull instead of guessing what the launcher is doing. The pane is only
+# opened when a fast-forward is actually about to happen; the caller closes it
+# and clears the screen afterwards.
+function Write-PanelLine {
+    param([string]$Text, [ConsoleColor]$Color = [ConsoleColor]::Gray)
+    $width = 66
+    if ($null -eq $Text) { $Text = "" }
+    $Text = $Text -replace "`t", "    "
+    while ($Text.Length -gt $width) {
+        Write-Host ("  | {0,-66} |" -f $Text.Substring(0, $width)) -ForegroundColor $Color
+        $Text = $Text.Substring($width)
+    }
+    Write-Host ("  | {0,-66} |" -f $Text) -ForegroundColor $Color
+}
+
+function Show-UpdatePanel {
+    param([string]$Title = "LAUNCHER UPDATE LOG")
+    Write-Host ""
+    Write-Host ("  +" + ("-" * 68) + "+") -ForegroundColor DarkCyan
+    Write-PanelLine $Title Cyan
+    Write-Host ("  +" + ("-" * 68) + "+") -ForegroundColor DarkCyan
+}
+
+function Write-UpdateLog {
+    param([string]$Line)
+    $color = if ($Line.StartsWith(">")) { [ConsoleColor]::DarkYellow } else { [ConsoleColor]::Gray }
+    Write-PanelLine $Line $color
+}
+
+function Close-UpdatePanel {
+    param([string]$Message, [ConsoleColor]$Color = [ConsoleColor]::Green)
+    Write-Host ("  +" + ("-" * 68) + "+") -ForegroundColor DarkCyan
+    Write-PanelLine $Message $Color
+    Write-Host ("  +" + ("-" * 68) + "+") -ForegroundColor DarkCyan
+    Write-Host ""
+}
+
+function Clear-LauncherScreen {
+    if ([Console]::IsOutputRedirected) { return }
+    try { Clear-Host } catch { }
 }
 
 # Keep this checkout current without ever overwriting local work: only a clean
 # checkout that is strictly behind origin/main is fast-forwarded. The running
 # PowerShell process keeps its parsed copy, so launcher changes apply next run;
 # the MCP server (started later) uses the updated files immediately.
+#
+# This function deliberately has no UI calls. It returns a result object with
+# -PassThru and sends git output to the optional OnLine callback, which lets the
+# launcher draw the log pane while the update regression test calls it headless.
 function Update-LauncherRepo {
-    if ($noUpdateMode) { return }
-    if (-not (Test-Path (Join-Path $script:Root ".git"))) { return }
+    param(
+        [scriptblock]$OnUpdateStart,
+        [scriptblock]$OnLine,
+        [switch]$PassThru
+    )
+
+    $result = [pscustomobject]@{
+        Status  = "skipped"
+        Message = ""
+        Warning = $false
+        Before  = ""
+        After   = ""
+        Lines   = @()
+    }
+
+    if ($noUpdateMode) {
+        if ($PassThru) { return $result }
+        return
+    }
+    if (-not (Test-Path (Join-Path $script:Root ".git"))) {
+        if ($PassThru) { return $result }
+        return
+    }
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if (-not $git) {
-        Write-Step "Update check skipped: git is not installed."
+        $result.Message = "Update check skipped: git is not installed."
+        if ($PassThru) { return $result }
         return
     }
     $env:GIT_TERMINAL_PROMPT = "0"
-    Write-Step "Checking GitHub for launcher updates..."
+
     # Do not pipe git through Select-Object -First 1: stopping the pipeline
     # early sets $LASTEXITCODE to -1 even when git succeeded.
     $before = @(& $git.Source -C $script:Root rev-parse HEAD 2>$null)[0]
     if ($LASTEXITCODE -ne 0 -or -not $before) {
-        Write-Step "Update check skipped: this folder is not a git checkout."
+        $result.Message = "Update check skipped: this folder is not a git checkout."
+        if ($PassThru) { return $result }
         return
     }
-    & $git.Source -C $script:Root fetch --quiet origin main 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warn "Update check skipped: git fetch failed (offline or no access)."
+    $result.Before = $before
+
+    # Capture the fetch output first. If there is nothing to update, it is
+    # discarded; if there is, it is replayed into the log pane before the pull.
+    $fetchLines = New-Object System.Collections.Generic.List[string]
+    $fetchCode = 1
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $git.Source -C $script:Root fetch --progress origin main 2>&1 | ForEach-Object {
+            foreach ($part in (([string]$_) -split "`r")) {
+                $trimmed = $part.TrimEnd()
+                if ($trimmed) { $fetchLines.Add($trimmed) }
+            }
+        }
+        $fetchCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($fetchCode -ne 0) {
+        $result.Message = "Update check skipped: git fetch failed (offline or no access)."
+        $result.Warning = $true
+        if ($PassThru) { return $result }
         return
     }
+
     $remote = @(& $git.Source -C $script:Root rev-parse origin/main 2>$null)[0]
     if (-not $remote) {
-        Write-Warn "Update check skipped: origin/main was not found."
+        $result.Message = "Update check skipped: origin/main was not found."
+        $result.Warning = $true
+        if ($PassThru) { return $result }
         return
     }
     if ($remote -eq $before) {
-        Write-Step "Launcher is up to date."
+        $result.Status = "current"
+        $result.Message = "Launcher is up to date."
+        if ($PassThru) { return $result }
         return
     }
     & $git.Source -C $script:Root merge-base --is-ancestor $before $remote 2>$null
     if ($LASTEXITCODE -ne 0) {
-        Write-Warn "Local commits differ from GitHub; auto-update skipped."
+        $result.Message = "Local commits differ from GitHub; auto-update skipped."
+        $result.Warning = $true
+        if ($PassThru) { return $result }
         return
     }
     $dirty = (& $git.Source -C $script:Root status --porcelain 2>$null)
     if ($dirty) {
-        Write-Warn "Uncommitted local changes present; auto-update skipped."
+        $result.Message = "Uncommitted local changes present; auto-update skipped."
+        $result.Warning = $true
+        if ($PassThru) { return $result }
         return
     }
-    Write-Step "Newer commits found; fast-forwarding this checkout..."
-    & $git.Source -C $script:Root pull --ff-only --quiet origin main 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $after = @(& $git.Source -C $script:Root rev-parse --short HEAD 2>$null)[0]
-        Write-Ok "Updated launcher to $after (server changes apply now; launcher changes next run)."
-    } else {
-        Write-Warn "Auto-update failed; continuing with the local version."
+
+    if ($OnUpdateStart) { $null = & $OnUpdateStart }
+    $allLines = New-Object System.Collections.Generic.List[string]
+    $allLines.Add("> git fetch --progress origin main")
+    foreach ($line in $fetchLines) { $allLines.Add($line) }
+    if ($OnLine) {
+        $null = & $OnLine "> git fetch --progress origin main"
+        foreach ($line in $fetchLines) { $null = & $OnLine $line }
+        $null = & $OnLine "> git pull --ff-only --progress origin main"
     }
+    $allLines.Add("> git pull --ff-only --progress origin main")
+
+    $pullCode = 1
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $git.Source -C $script:Root pull --ff-only --progress origin main 2>&1 | ForEach-Object {
+            foreach ($part in (([string]$_) -split "`r")) {
+                $trimmed = $part.TrimEnd()
+                if ($trimmed) {
+                    $allLines.Add($trimmed)
+                    if ($OnLine) { $null = & $OnLine $trimmed }
+                }
+            }
+        }
+        $pullCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+
+    $after = @(& $git.Source -C $script:Root rev-parse --short HEAD 2>$null)[0]
+    $result.After = $after
+    $result.Lines = $allLines.ToArray()
+    if ($pullCode -eq 0) {
+        $result.Status = "updated"
+        $result.Message = "Updated launcher to $after (server changes apply now; launcher changes next run)."
+    } else {
+        $result.Status = "failed"
+        $result.Message = "Auto-update failed; continuing with the local version."
+        $result.Warning = $true
+    }
+    if ($PassThru) { return $result }
+    return
 }
 
 if ($directoryError) { Fail $directoryError }
@@ -464,11 +642,33 @@ function Resolve-Uv {
 }
 
 # --------------------------------------------------------------- prerequisites
-Write-Host ""
-Write-Host "  OpenCode + computer use (this session only)" -ForegroundColor Cyan
-Write-Host "  ------------------------------------------" -ForegroundColor DarkCyan
-
-Update-LauncherRepo
+Show-LauncherHeader
+if (-not $noUpdateMode) { Write-Step "Checking GitHub for launcher updates..." }
+$updateResult = Update-LauncherRepo -PassThru `
+    -OnUpdateStart { Show-UpdatePanel "LAUNCHER UPDATE LOG" } `
+    -OnLine { param([string]$Line) Write-UpdateLog $Line }
+if ($updateResult) {
+    switch ($updateResult.Status) {
+        "updated" {
+            Close-UpdatePanel "Update complete - ready for launch" Green
+            Start-Sleep -Milliseconds 1200
+            Clear-LauncherScreen
+            Show-LauncherHeader
+            Write-Ok $updateResult.Message
+        }
+        "failed" {
+            # Keep the pane on screen so the failing git output can be read.
+            Close-UpdatePanel "Update failed - continuing with local version" Yellow
+            Write-Warn $updateResult.Message
+        }
+        default {
+            if ($updateResult.Message) {
+                if ($updateResult.Warning) { Write-Warn $updateResult.Message }
+                else { Write-Step $updateResult.Message }
+            }
+        }
+    }
+}
 
 if (-not (Test-Path $script:ServerScript)) {
     Fail "Missing $script:ServerScript. Keep the scripts folder next to Computer-Use.cmd."
@@ -903,6 +1103,11 @@ if ($pairMode) {
 
 # ------------------------------------------------------------ normal launch
 # Merge over any inline config the user already had; nothing is written to disk.
+# The instructions file is loaded into every session launched here, so the model
+# knows it has native computer tools before it reaches for COM/RPA scripts.
+if (-not (Test-Path -LiteralPath $script:InstructionsPath)) {
+    Write-Warn "Agent guide missing: $script:InstructionsPath"
+}
 $configJson = $null
 if ($env:OPENCODE_CONFIG_CONTENT) {
     try {
@@ -914,6 +1119,12 @@ if ($env:OPENCODE_CONFIG_CONTENT) {
             $base.mcp | Add-Member -NotePropertyName servers -NotePropertyValue ([pscustomobject]@{}) -Force
         }
         $base.mcp.servers | Add-Member -NotePropertyName computer -NotePropertyValue ([pscustomobject]$serverEntry) -Force
+        $instructions = @()
+        if ($base.instructions) { $instructions = @($base.instructions) }
+        if ($instructions -notcontains $script:InstructionsPath) {
+            $instructions += $script:InstructionsPath
+        }
+        $base | Add-Member -NotePropertyName instructions -NotePropertyValue $instructions -Force
         $configJson = $base | ConvertTo-Json -Depth 20 -Compress
     } catch {
         Write-Warn "Could not merge OPENCODE_CONFIG_CONTENT; replacing it for this session."
@@ -921,13 +1132,20 @@ if ($env:OPENCODE_CONFIG_CONTENT) {
 }
 if (-not $configJson) {
     $configJson = [ordered]@{
-        '$schema' = "https://opencode.ai/config.json"
-        mcp       = [ordered]@{ servers = [ordered]@{ computer = $serverEntry } }
+        '$schema'     = "https://opencode.ai/config.json"
+        mcp           = [ordered]@{ servers = [ordered]@{ computer = $serverEntry } }
+        instructions  = @($script:InstructionsPath)
     } | ConvertTo-Json -Depth 20 -Compress
 }
 
 $env:COMPUTER_USE_SESSION_TOKEN = $token
 $env:OPENCODE_CONFIG_CONTENT = $configJson
+
+if ($PrintConfig) {
+    $safeConfig = $configJson -replace [regex]::Escape($token), "<session-token>"
+    Write-Output $safeConfig
+    exit 0
+}
 
 # ------------------------------------------------------------------- launching
 if ($readOnlyMode) {
@@ -936,6 +1154,7 @@ if ($readOnlyMode) {
 } else {
     Write-Ok "Native computer use attached for this session (UI Automation + screen/mouse/keyboard)."
 }
+Write-Step "Agent guide: native computer tools first; COM/RPA scripts are discouraged."
 Write-Step "Session token: $($token.Substring(0, 8))... (dies with this process)"
 Write-Step "Working folder: $runDirectory"
 Write-Step "No global config was modified. Ctrl+C / exit OpenCode to detach."

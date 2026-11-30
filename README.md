@@ -65,6 +65,32 @@ a grounding endpoint and key management, and duplicates the planning OpenCode
 already does. Here OpenCode sees the tree/screenshot, chooses the next native
 action and verifies the result — one model, one policy, one audit trail.
 
+### Agent behavior: native tools first
+
+The launcher injects `scripts\computer-use.instructions.md` into every session
+through OpenCode's `instructions` config, using an absolute path so it loads no
+matter which project folder you launched from. The guide tells the model to:
+
+- treat the `computer` tools as the primary way to do GUI work, not a fallback;
+- not write COM/ActiveX, `win32com`, `comtypes`, `pyautogui`, `pywinauto`,
+  Selenium, Playwright, AutoHotkey, or UI-Automation scripts to drive an app;
+- start with `snapshot`/`find_elements`, prefer element actions over pixel
+  clicks, and verify every meaningful action;
+- build presentations and Office documents through the application's UI (the
+  guide includes a PowerPoint walkthrough) instead of `win32com`;
+- ask before closing unsaved work, deleting files, sending messages, or other
+  irreversible actions.
+
+This is guidance, not enforcement: the MCP server still owns the hard limits
+(43 tools, read-only mode, launcher lease, audit log). To check that the guide
+and MCP entry are injected without launching OpenCode:
+
+```powershell
+.\Computer-Use.cmd -PrintConfig -NoUpdate
+```
+
+The session token is redacted in that output.
+
 ### How this compares with other computer-use servers
 
 The design borrows the parts that made other projects reliable:
@@ -96,14 +122,15 @@ cd C:\Users\Admin\projects\demo
 .\Computer-Use.cmd --prompt "Open Notepad and type hello"
 ```
 
-### Startup warning
+### Startup countdown
 
 Once the runtime is ready and just before OpenCode starts, the launcher prints a
 short banner explaining what is about to be attached: full desktop control, or
-read-only inspection. It does **not** wait or require a keypress, so the launch
-stays fast. The banner names the project folder, the **Ctrl+Alt+F12** pause
-hotkey and the audit log, so the last thing on screen before the session opens
-is the scope of the grant. OpenCode starts immediately after it.
+read-only inspection. It then counts down from **four seconds**; press any key
+to start OpenCode immediately. The banner names the project folder, the
+**Ctrl+Alt+F12** pause hotkey and the audit log, so the last thing on screen
+before the session opens is the scope of the grant. Redirected or
+non-interactive input skips the countdown, so scripted launches never block.
 
 ### Launcher updates
 
@@ -113,6 +140,14 @@ startup. If the checkout is **clean and strictly behind**, it fast-forwards with
 never overwritten; the check is skipped with a warning instead. `.runtime\`,
 `vendor\` and ignored files are untouched, so the private Python, venv, logs and
 cached tools survive updates.
+
+When an update is available, a bordered **update log** pane opens in the console
+and streams the `git fetch` and `git pull` output, including progress and changed
+files. On success the pane reports **“Update complete - ready for launch”**, then
+the launcher clears the screen, reprints the normal header and continues. If the
+pull fails, the pane stays on screen with the failing git output and the local
+version still launches. No pane is shown when the checkout is already current,
+dirty, diverged or offline.
 
 Launcher changes (`Computer-Use.cmd`, `Start-ComputerUse.ps1`) apply on the
 **next** run; MCP server changes apply immediately because the server starts
@@ -228,6 +263,7 @@ switches:
 | `-Reinstall` | Wipe and rebuild `.runtime\venv` |
 | `-SelfTest` | Check the whole native surface without launching OpenCode: 43 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, element actions on a throwaway WinForms harness (no localized system dialogs), tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
 | `-NoUpdate` | Skip the GitHub auto-update check for this run |
+| `-PrintConfig` | Print the session-only OpenCode config as JSON and exit; the token is redacted, so you can verify the MCP entry and injected agent guide |
 | `-PrepareVendor` | Copy portable OpenCode + uv into `vendor\` (toolchain only; Python and packages are still downloaded on first run) |
 
 An older install that still carries the previous agent packages can reclaim the
@@ -415,10 +451,11 @@ per-call audit trail is `.runtime\logs\actions.log` (rotated to `actions.log.1`)
 Computer-Use.cmd              <- double-click this (session-only launcher)
 scripts\Start-ComputerUse.ps1 <- bootstrap: auto-update, portable tools, runtime, token, launch
 scripts\computer_use_mcp.py   <- the computer-use MCP server (43 tools)
+scripts\computer-use.instructions.md <- agent guide injected into every session
 scripts\selftest.py           <- -SelfTest implementation
 scripts\scratch_editor.py     <- throwaway Tk window the self-test types into
 scripts\scratch_uia.ps1       <- throwaway WinForms window with stable UIA controls
-scripts\update_selftest.ps1   <- offline test of auto-update against a temporary repo
+scripts\update_selftest.ps1   <- offline tests: auto-update, update log pane, countdown, agent guide
 vendor\opencode\opencode.exe  <- portable OpenCode (compiled binary, embedded Bun)
 vendor\uv\uv.exe              <- portable uv (fetches Python/packages unless bundled)
 .runtime\tools                <- private Python + downloaded tool/uv cache

@@ -3,9 +3,13 @@
 # Start-ComputerUse.ps1, and proves:
 #   * a clean checkout strictly behind origin is fast-forwarded
 #   * .runtime user data survives the update
+#   * the update opens the log pane and streams the git fetch/pull output
+#   * an up-to-date checkout reports "current"
 #   * a dirty checkout is never overwritten
 #   * a diverged checkout (local commits) is never merged or reset
-#   * -NoUpdate skips the check
+#   * -NoUpdate skips the check and reports "skipped"
+#   * the startup countdown accepts any key and skips redirected input
+#   * the agent guide exists and names native tools, COM, and presentations
 $ErrorActionPreference = "Stop"
 
 $launcher = Join-Path $PSScriptRoot "Start-ComputerUse.ps1"
@@ -26,6 +30,14 @@ if (-not $functionAst) {
     throw "Update-LauncherRepo not found in $launcher"
 }
 Invoke-Expression $functionAst.Extent.Text
+$warningAst = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq "Show-ComputerUseWarning"
+}, $true)
+if (-not $warningAst) {
+    throw "Show-ComputerUseWarning not found in $launcher"
+}
 
 function Write-Step { param([string]$Message) Write-Host "  $Message" }
 function Write-Warn { param([string]$Message) Write-Host "  ! $Message" }
@@ -97,7 +109,11 @@ try {
 
     $script:Root = $work
     $noUpdateMode = $false
-    Update-LauncherRepo
+    $script:panelOpened = $false
+    $script:updateLines = New-Object System.Collections.Generic.List[string]
+    $updateResult = Update-LauncherRepo -PassThru `
+        -OnUpdateStart { $script:panelOpened = $true } `
+        -OnLine { param([string]$Line) $script:updateLines.Add($Line) }
 
     $workHead = (Invoke-Git $work @("rev-parse", "HEAD")).Trim()
     $seedHead = (Invoke-Git $seed @("rev-parse", "HEAD")).Trim()
@@ -108,6 +124,22 @@ try {
     Check "runtime user data preserved" (
         (Get-Content (Join-Path $work ".runtime\userdata.txt") -Raw).Trim() -eq "keep me"
     )
+    Check "update result reported" (
+        $updateResult -and $updateResult.Status -eq "updated"
+    ) $(if ($updateResult) { $updateResult.Status } else { "no result" })
+    Check "update reports new commit" (
+        $updateResult -and $seedHead.StartsWith($updateResult.After)
+    ) $(if ($updateResult) { $updateResult.After } else { "no result" })
+    Check "update opens log pane" $script:panelOpened
+    $logText = $script:updateLines -join "`n"
+    Check "update streams git log" (
+        $script:updateLines.Count -gt 0 -and $logText -match "git pull"
+    ) "$($script:updateLines.Count) line(s)"
+
+    $currentResult = Update-LauncherRepo -PassThru
+    Check "up-to-date result" (
+        $currentResult -and $currentResult.Status -eq "current"
+    ) $(if ($currentResult) { $currentResult.Status } else { "no result" })
 
     Set-Content -Path (Join-Path $work "tracked.txt") -Value "local edit" -Encoding ascii
     Set-Content -Path (Join-Path $seed "tracked.txt") -Value "v3" -Encoding ascii
@@ -125,9 +157,12 @@ try {
     Commit-And-Push $seed "v4"
     $beforeSkip = (Invoke-Git $work @("rev-parse", "HEAD")).Trim()
     $noUpdateMode = $true
-    Update-LauncherRepo
+    $skipResult = Update-LauncherRepo -PassThru
     $afterSkip = (Invoke-Git $work @("rev-parse", "HEAD")).Trim()
     Check "-NoUpdate leaves HEAD alone" ($beforeSkip -eq $afterSkip)
+    Check "-NoUpdate reports skipped" (
+        $skipResult -and $skipResult.Status -eq "skipped"
+    ) $(if ($skipResult) { $skipResult.Status } else { "no result" })
 
     # A clean checkout with local commits is diverged, not behind. The launcher
     # must not merge or reset it even when origin moved on.
@@ -145,6 +180,72 @@ try {
         (Test-Path (Join-Path $work "local-only.txt")) -and
         ((Get-Content (Join-Path $work "local-only.txt") -Raw).Trim() -eq "local work")
     )
+
+    $guide = Join-Path $PSScriptRoot "computer-use.instructions.md"
+    $guideText = if (Test-Path $guide) { Get-Content $guide -Raw } else { "" }
+    Check "agent guide exists" (Test-Path $guide)
+    Check "agent guide names native tools and COM" (
+        $guideText -match '`computer` tools' -and
+        $guideText -match 'win32com' -and
+        $guideText -match 'Presentations'
+    )
+
+    $launcherText = Get-Content $launcher -Raw
+    Check "launcher injects agent guide" (
+        $launcherText -match '\$script:InstructionsPath' -and
+        $launcherText -match 'NotePropertyName instructions'
+    )
+    Check "launcher exposes -PrintConfig" ($launcherText -match '\[switch\]\$PrintConfig')
+    Check "launcher has update log pane" (
+        $launcherText -match 'function Show-UpdatePanel' -and
+        $launcherText -match 'function Write-UpdateLog' -and
+        $launcherText -match 'function Close-UpdatePanel' -and
+        $launcherText -match 'function Clear-LauncherScreen'
+    )
+
+    # The interactive countdown is exercised manually; this proves the
+    # redirected-input branch stays fast so scripted launches never hang.
+    $warningText = $warningAst.Extent.Text
+    Check "countdown defaults to four seconds" ($warningText -match '\[int\]\$Seconds = 4')
+    Check "countdown accepts any key" (
+        $warningText -match 'KeyAvailable' -and $warningText -match 'ReadKey'
+    )
+    Check "countdown detects redirected input" ($warningText -match 'IsInputRedirected')
+
+    $warningProbe = Join-Path $base "warning_probe.ps1"
+    $warningOut = Join-Path $base "warning.out.txt"
+    $warningErr = Join-Path $base "warning.err.txt"
+    $emptyInput = Join-Path $base "empty.stdin.txt"
+    Set-Content -Path $emptyInput -Value "" -Encoding ascii
+    $probeLines = @(
+        'function Write-Step { param([string]$Message) Write-Host "  $Message" }',
+        '$readOnlyMode = $false',
+        '$runDirectory = "C:\probe"',
+        $warningText,
+        '$start = Get-Date',
+        'Show-ComputerUseWarning -Seconds 4',
+        '$elapsed = ((Get-Date) - $start).TotalSeconds',
+        'Write-Host ("ELAPSED={0:N2}" -f $elapsed)'
+    )
+    Set-Content -Path $warningProbe -Value ($probeLines -join "`n") -Encoding utf8
+    $warningProcess = Start-Process powershell -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$warningProbe`""
+    ) -RedirectStandardInput $emptyInput -RedirectStandardOutput $warningOut `
+        -RedirectStandardError $warningErr -PassThru -Wait
+    $warningOutput = if (Test-Path $warningOut) {
+        Get-Content $warningOut -Raw
+    } else {
+        ""
+    }
+    Check "countdown probe exits cleanly" ($warningProcess.ExitCode -eq 0) "code $($warningProcess.ExitCode)"
+    Check "countdown skips redirected input" ($warningOutput -match "Non-interactive launch")
+    $elapsedMatch = [regex]::Match($warningOutput, "ELAPSED=([0-9.]+)")
+    $elapsedSeconds = if ($elapsedMatch.Success) {
+        [double]::Parse($elapsedMatch.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
+    } else {
+        999
+    }
+    Check "countdown skip is immediate" ($elapsedSeconds -lt 2) ("{0:N2}s" -f $elapsedSeconds)
 }
 catch {
     Write-Host "  [!!] unexpected: $($_.Exception.Message)"
