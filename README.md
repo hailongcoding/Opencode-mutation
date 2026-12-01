@@ -65,21 +65,32 @@ a grounding endpoint and key management, and duplicates the planning OpenCode
 already does. Here OpenCode sees the tree/screenshot, chooses the next native
 action and verifies the result — one model, one policy, one audit trail.
 
-### Agent behavior: native tools first
+### Agent behavior: best route for the task
 
 The launcher injects `scripts\computer-use.instructions.md` into every session
 through OpenCode's `instructions` config, using an absolute path so it loads no
 matter which project folder you launched from. The guide tells the model to:
 
-- treat the `computer` tools as the primary way to do GUI work, not a fallback;
-- not write COM/ActiveX, `win32com`, `comtypes`, `pyautogui`, `pywinauto`,
-  Selenium, Playwright, AutoHotkey, or UI-Automation scripts to drive an app;
-- start with `snapshot`/`find_elements`, prefer element actions over pixel
-  clicks, and verify every meaningful action;
-- build presentations and Office documents through the application's UI (the
-  guide includes a PowerPoint walkthrough) instead of `win32com`;
-- ask before closing unsaved work, deleting files, sending messages, or other
-  irreversible actions.
+- choose the route that is most effective, efficient, appropriate, and safe;
+- use the native `computer` tools for visible GUI work, where they act on real
+  controls and show the user what happened;
+- use normal coding, file, shell, or web tools for code, files, data, research,
+  and bulk or API-driven work;
+- not force the MCP on non-GUI tasks, and not reflexively write COM/RPA scripts
+  for GUI tasks;
+- explore an unfamiliar app with a short bounded reconnaissance — snapshot,
+  search, scroll, tabs, overflow menus, keyboard focus — then form a hypothesis,
+  act, and verify;
+- continue quizzes, forms, wizards, and other multi-step flows to completion
+  instead of stopping at the first obstacle;
+- build a one-off presentation in the app UI (the guide includes a PowerPoint
+  walkthrough), while allowing a library/API for bulk generation when it is
+  clearly better;
+- ask before destructive actions the user did not request, and verify every
+  meaningful result.
+
+The guide is intentionally not “MCP at all costs.” It says to use the native
+tools when they are the best route, and normal tools when they are better.
 
 This is guidance, not enforcement: the MCP server still owns the hard limits
 (43 tools, read-only mode, launcher lease, audit log). To check that the guide

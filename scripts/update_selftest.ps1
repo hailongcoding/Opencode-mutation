@@ -9,7 +9,7 @@
 #   * a diverged checkout (local commits) is never merged or reset
 #   * -NoUpdate skips the check and reports "skipped"
 #   * the startup countdown accepts any key and skips redirected input
-#   * the agent guide exists and names native tools, COM, and presentations
+#   * the agent guide chooses the best route, explores, and covers COM trade-offs
 $ErrorActionPreference = "Stop"
 
 $launcher = Join-Path $PSScriptRoot "Start-ComputerUse.ps1"
@@ -184,7 +184,19 @@ try {
     $guide = Join-Path $PSScriptRoot "computer-use.instructions.md"
     $guideText = if (Test-Path $guide) { Get-Content $guide -Raw } else { "" }
     Check "agent guide exists" (Test-Path $guide)
-    Check "agent guide names native tools and COM" (
+    Check "agent guide chooses the best route" (
+        $guideText -match 'Choose the route' -and
+        $guideText -match 'Do not force either route' -and
+        $guideText -match 'most effective, efficient, appropriate, and safe' -and
+        $guideText -match 'file/data/code'
+    )
+    Check "agent guide explores and finishes" (
+        $guideText -match 'Explore, hypothesize, and finish' -and
+        $guideText -match 'hypothesis' -and
+        $guideText -match 'scroll_into_view' -and
+        $guideText -match 'quizzes'
+    )
+    Check "agent guide covers native tools and COM trade-offs" (
         $guideText -match '`computer` tools' -and
         $guideText -match 'win32com' -and
         $guideText -match 'Presentations'

@@ -13,8 +13,9 @@
          the native MCP dependencies.
       3. Starts the local computer-use MCP server as a child of OpenCode and
          injects it through OPENCODE_CONFIG_CONTENT for this process only. It
-         also injects scripts\computer-use.instructions.md, so the model uses
-         the native computer tools before writing COM/RPA automation code.
+         also injects scripts\computer-use.instructions.md, so the model picks
+         the best route: native tools for visible GUI work, direct file, data,
+         and code tools when those are clearly better.
 
     OpenCode is the only model in the loop: the tool surface is deterministic
     native automation (UI Automation, screen, mouse, keyboard), with no second
@@ -1104,7 +1105,7 @@ if ($pairMode) {
 # ------------------------------------------------------------ normal launch
 # Merge over any inline config the user already had; nothing is written to disk.
 # The instructions file is loaded into every session launched here, so the model
-# knows it has native computer tools before it reaches for COM/RPA scripts.
+# knows when native GUI tools are the right route and when direct tools are better.
 if (-not (Test-Path -LiteralPath $script:InstructionsPath)) {
     Write-Warn "Agent guide missing: $script:InstructionsPath"
 }
@@ -1154,7 +1155,7 @@ if ($readOnlyMode) {
 } else {
     Write-Ok "Native computer use attached for this session (UI Automation + screen/mouse/keyboard)."
 }
-Write-Step "Agent guide: native computer tools first; COM/RPA scripts are discouraged."
+Write-Step "Agent guide: choose the best route; native GUI tools for visible GUI work."
 Write-Step "Session token: $($token.Substring(0, 8))... (dies with this process)"
 Write-Step "Working folder: $runDirectory"
 Write-Step "No global config was modified. Ctrl+C / exit OpenCode to detach."

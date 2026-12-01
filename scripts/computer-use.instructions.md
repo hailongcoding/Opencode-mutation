@@ -1,57 +1,118 @@
-# Native computer use: use it first
+# Computer use: choose the best route
 
 This session has a `computer` MCP server that can see and operate the Windows
-desktop. It is the primary way to do GUI work here, not a fallback. The user
-attached it deliberately; use it before writing automation code.
+desktop. It is a strong option for GUI work, not a requirement for every task.
+The goal is the user's outcome, not using a particular tool. Choose the route
+that is most effective, efficient, appropriate, and safe.
 
-## Non-negotiable rules
+## Choose the route
 
-1. For any task that involves a desktop application, use the `computer` tools.
-   That includes clicking, typing, reading the screen, opening menus, filling
-   dialogs, switching windows, and saving files.
-2. Do **not** write or run GUI automation code to do the same job. In
-   particular, do not use COM/ActiveX, `win32com`, `comtypes`, `pyautogui`,
-   `pywinauto`, `uiautomation`, Selenium, Playwright, AutoHotkey, or a
-   PowerShell UI-Automation script to drive an application. Those are redundant
-   with the attached tools and are usually less reliable.
-3. Do not use the shell/terminal to open applications or send input. Use
-   `launch`, `press_keys`, `type_text`, `click_element`, and the other native
-   actions instead. The shell is for command-line work the user actually asked
-   for, not for driving a GUI.
-4. Do not use `fetch`/web tools to operate a desktop app. They are for reading
-   web content. If the task is to use a browser, operate the browser with the
-   `computer` tools.
-5. If a native tool fails, read the error, take a fresh `snapshot`, and retry
-   with a more specific native tool. Do not silently switch to a COM/RPA
-   script. If the native tools genuinely cannot do it, stop and tell the user
-   what failed before proposing code.
-6. Verify the result of every meaningful action. Do not claim a window opened,
+Use the native `computer` tools when the task is fundamentally about operating a
+visible GUI:
+
+- clicking, typing, reading, scrolling, or navigating a desktop app or browser;
+- work the user needs to see happen or verify visually;
+- apps with no usable API/CLI, or one-off interactions where scripting would be
+  slower and more fragile.
+
+Use normal coding, file, shell, or web tools when the task is fundamentally not
+GUI work:
+
+- editing code, configs, documents, or data files;
+- web research or reading a URL's content;
+- bulk or repeatable operations with a documented API/CLI;
+- generating structured files or many documents where a library/API is clearly
+  more reliable;
+- tasks where the user asked for code or a file, not a UI demonstration.
+
+Do not force either route. Do not drive a GUI just to prove the MCP works, and
+do not write COM/RPA automation just to avoid the MCP. When both work, prefer
+the route with fewer steps, less fragility, clearer verification, and the least
+risk. Native GUI tools usually win for one-off visible GUI work because they
+act on real controls; direct tools usually win for file/data/code work because
+they avoid brittle UI navigation. If the user asks for a specific route, honor
+it unless it is unsafe.
+
+For visible GUI interaction, prefer the native tools over shell-synthesized
+clicks and keys; the shell is for command-line work, not a backdoor GUI driver.
+Do not use `fetch`/web tools to operate a desktop app; they are for reading web
+content.
+
+If a programmatic GUI route (COM/ActiveX, `win32com`, `comtypes`, `pyautogui`,
+`pywinauto`, Selenium, Playwright, AutoHotkey, or a UIA script) is genuinely the
+best option, explain why and use it when appropriate. Ask first if it changes
+the user's environment or bypasses the visible UI they asked you to use. Never
+silently fall back to it after a native tool error.
+
+## Non-negotiable safety rules
+
+1. Verify the result of every meaningful action. Do not claim a window opened,
    a slide was created, or a file was saved without evidence from `snapshot`,
    `read_element`, `get_element_state`, `read_table`, `list_windows`, or a
    screenshot.
-7. Ask before destructive or irreversible actions: closing unsaved work,
-   deleting files, sending messages, submitting forms, purchases, or changing
-   system settings.
-8. Do not click, type into, or close the terminal window that is running
+2. Ask before destructive or irreversible actions the user did not already
+   request: closing unsaved work, deleting files, sending messages, purchases,
+   or changing system settings. If the user explicitly asked you to complete a
+   form or quiz, submitting its answers is part of that request; do not stop to
+   ask at every question.
+3. Do not click, type into, or close the terminal window that is running
    OpenCode unless the user explicitly asks you to.
+4. Do not type passwords or other secrets unless the user explicitly asks and
+   understands the risk.
+5. In read-only mode, inspection tools work but every action is blocked. Say so
+   instead of repeatedly retrying a blocked action.
+6. If a native tool fails, read the error, take a fresh `snapshot`, and try a
+   more specific native tool or a different route. Do not silently switch to a
+   COM/RPA script. If the task is genuinely blocked, stop and tell the user
+   what you tried.
 
-## Start with observation
+## Explore, hypothesize, and finish
+
+For an unfamiliar app or a multi-step flow, do a short reconnaissance pass.
+This is not exhaustive wandering; it is enough to act confidently.
 
 - If you do not know the window title, call `list_windows` first.
-- For a known window, call `snapshot(window=...)`. It returns an accessibility
-  tree with stable `eN` ids, a screenshot, and the window rectangle in one
-  round trip. Prefer this to a bare screenshot.
+- Call `snapshot(window=...)` for the target window. It returns the
+  accessibility tree with stable `eN` ids, a screenshot, and the window
+  rectangle in one round trip. Prefer it to a bare screenshot.
 - For a large or unfamiliar window, use `find_elements(query=..., window=...,
-  control_type=...)` to locate the relevant controls instead of dumping
-  everything.
-- Use `ui_tree` when you only need the text tree, and `screenshot` when you
-  only need pixels.
+  control_type=...)` to locate relevant controls instead of dumping everything.
+- Use `ui_tree` for text only and `screenshot` for pixels only.
 - `eN` ids belong to the most recent `snapshot`/`ui_tree`/`find_elements` call
   for that window. Take a fresh snapshot after the UI changes; do not reuse
   stale ids.
 - Do not re-snapshot after every keystroke. Snapshot once, act on several
   controls, then verify with a cheap read and snapshot again only when the tree
   has actually changed.
+
+Before concluding that a control is missing, check the likely hiding places:
+
+- scroll the page or content pane (`scroll(target=..., window=...)`, or
+  `scroll(x=..., y=...)` over the content when the tree has no scrollable pane)
+  and re-snapshot;
+- use `scroll_into_view` for a known item;
+- check tabs, collapsed sections, overflow/"More" menus, dialogs, and other
+  windows;
+- try keyboard focus order (`Tab`, arrow keys) and standard shortcuts;
+- for canvas/Electron content with no useful tree, use `screenshot` plus
+  `find_text`/`click_text` when OCR is available.
+
+Form a one-line hypothesis before acting, for example: "Check Answer should
+reveal feedback and a Next button." Act on the cheapest safe control, then
+verify the state change. Use visible labels and standard conventions: Enter
+submits, Tab moves focus, Space toggles, Esc closes, arrows navigate lists.
+
+For quizzes, forms, wizards, and other multi-step flows, find the current step
+and primary action (`Check`, `Submit`, `Next`, `Continue`), select or type the
+answer, submit/check it, read the feedback, and advance. Handle validation
+errors and repeat until the flow reports completion. Report the score/result if
+the app shows it.
+
+Do not stop after the first successful click or the first obstacle, and do not
+ask the user to scroll or click for you when the native tools can do it.
+
+Bound the exploration: a few targeted probes, not every menu and setting.
+Explore more only when the task requires it or the user asks.
 
 ## Choose the right native action
 
@@ -108,9 +169,11 @@ building it through its UI with the native tools.
 6. Re-read the slide count/title or take a snapshot to confirm the deck was
    actually created.
 
-Do not create a Python `win32com`/`comtypes` script to build the deck. If you
-believe a file-only library is genuinely better for the user's request, ask
-first; do not quietly switch to code.
+For a one-off deck, the app UI is usually the best route. If a library/API is
+genuinely better for the user's request (for example, generating many decks
+from structured data), explain why and use it; ask first only if it changes the
+user's environment or bypasses a UI they explicitly asked to see. Do not
+quietly switch without saying why.
 
 ## Office and browser notes
 
