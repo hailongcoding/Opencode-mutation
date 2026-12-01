@@ -283,4 +283,72 @@ $stopButton.Add_Click({
 })
 $form.Controls.Add($stopButton)
 
+# Scrollable discovery target for the explore tool: the first three controls
+# are visible, while Next/Finish/Submit sit below the panel's fold. Submit is
+# disabled so the report has to distinguish "primary" from "actionable".
+$explorePanel = New-Object Windows.Forms.Panel
+$explorePanel.Name = "ExplorePanel"
+$explorePanel.Location = New-Object Drawing.Point(620, 470)
+$explorePanel.Size = New-Object Drawing.Size(250, 140)
+$explorePanel.AutoScroll = $true
+$explorePanel.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
+$form.Controls.Add($explorePanel)
+
+$exploreQuestion = New-Object Windows.Forms.Label
+$exploreQuestion.Name = "ExploreQuestion"
+$exploreQuestion.Text = "Question: Which planet has the most moons?"
+$exploreQuestion.AutoSize = $true
+$exploreQuestion.Location = New-Object Drawing.Point(5, 5)
+$explorePanel.Controls.Add($exploreQuestion)
+
+$exploreSaturn = New-Object Windows.Forms.RadioButton
+$exploreSaturn.Name = "ExploreSaturn"
+$exploreSaturn.Text = "Saturn"
+$exploreSaturn.AutoSize = $true
+$exploreSaturn.Checked = $true
+$exploreSaturn.Location = New-Object Drawing.Point(5, 30)
+$explorePanel.Controls.Add($exploreSaturn)
+
+$exploreJupiter = New-Object Windows.Forms.RadioButton
+$exploreJupiter.Name = "ExploreJupiter"
+$exploreJupiter.Text = "Jupiter"
+$exploreJupiter.AutoSize = $true
+$exploreJupiter.Location = New-Object Drawing.Point(5, 55)
+$explorePanel.Controls.Add($exploreJupiter)
+
+$exploreCheck = New-Object Windows.Forms.Button
+$exploreCheck.Name = "ExploreCheck"
+$exploreCheck.Text = "Check Answer"
+$exploreCheck.Location = New-Object Drawing.Point(5, 90)
+$exploreCheck.Width = 120
+$exploreCheck.Add_Click({
+    $exploreQuestion.Text = "Correct! Well done."
+    Set-State "explore-check"
+})
+$explorePanel.Controls.Add($exploreCheck)
+
+$exploreNext = New-Object Windows.Forms.Button
+$exploreNext.Name = "ExploreNext"
+$exploreNext.Text = "Next Step"
+$exploreNext.Location = New-Object Drawing.Point(5, 300)
+$exploreNext.Width = 120
+$exploreNext.Add_Click({ Set-State "explore-next" })
+$explorePanel.Controls.Add($exploreNext)
+
+$exploreFinish = New-Object Windows.Forms.Button
+$exploreFinish.Name = "ExploreFinish"
+$exploreFinish.Text = "Finish"
+$exploreFinish.Location = New-Object Drawing.Point(5, 350)
+$exploreFinish.Width = 120
+$exploreFinish.Add_Click({ Set-State "explore-finish" })
+$explorePanel.Controls.Add($exploreFinish)
+
+$exploreSubmit = New-Object Windows.Forms.Button
+$exploreSubmit.Name = "ExploreSubmit"
+$exploreSubmit.Text = "Submit Answer"
+$exploreSubmit.Location = New-Object Drawing.Point(5, 400)
+$exploreSubmit.Width = 120
+$exploreSubmit.Enabled = $false
+$explorePanel.Controls.Add($exploreSubmit)
+
 [void]$form.ShowDialog()

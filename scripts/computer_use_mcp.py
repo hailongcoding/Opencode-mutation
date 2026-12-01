@@ -129,11 +129,11 @@ def _read_only() -> bool:
 # These tools cannot change the desktop (clipboard still checks its action).
 _READ_ONLY_TOOLS = frozenset(
     {
-        "screenshot", "screen_info", "ui_tree", "snapshot", "find_elements",
-        "read_element", "list_windows", "wait_for_window", "wait_for_element",
-        "wait", "clipboard", "runtime_status", "get_element_state", "read_table",
-        "find_text", "wait_for_idle", "wait_for_change", "highlight_element",
-        "release_all", "pause",
+        "screenshot", "screen_info", "ui_tree", "snapshot", "explore",
+        "find_elements", "read_element", "list_windows", "wait_for_window",
+        "wait_for_element", "wait", "clipboard", "runtime_status",
+        "get_element_state", "read_table", "find_text", "wait_for_idle",
+        "wait_for_change", "highlight_element", "release_all", "pause",
     }
 )
 
@@ -141,7 +141,7 @@ _READ_ONLY_TOOLS = frozenset(
 def _read_only_block() -> str:
     return (
         "BLOCKED: this Computer-Use session is read-only. Inspection tools "
-        "(snapshot, ui_tree, screenshot, find_elements, read_element, "
+        "(explore, snapshot, ui_tree, screenshot, find_elements, read_element, "
         "get_element_state, read_table, find_text, list_windows, waits, "
         "runtime_status, clipboard get) are available, but every mouse, "
         "keyboard, window and launch action is disabled."
@@ -888,6 +888,45 @@ _INTERACTIVE = set(_CLICKABLE) | {
     "Tree", "Header", "HeaderItem", "ColumnHeader",
 }
 
+_ACTION_TYPES = {
+    "Button", "Hyperlink", "MenuItem", "TabItem", "ListItem", "TreeItem",
+    "SplitButton",
+}
+_ACTION_KIND_ORDER = {
+    "Button": 0, "SplitButton": 0, "Hyperlink": 0, "MenuItem": 0,
+    "TabItem": 1, "ListItem": 2, "TreeItem": 2,
+}
+_DATA_ITEM_TYPES = {"ListItem", "TreeItem", "DataItem"}
+_INPUT_TYPES = {"Edit", "ComboBox", "CheckBox", "RadioButton", "Slider", "Spinner"}
+_INPUT_TYPES_ORDER = {
+    "Edit": 0, "ComboBox": 1, "CheckBox": 2, "RadioButton": 3,
+    "Slider": 4, "Spinner": 5,
+}
+_SCROLLABLE_TYPES = {
+    "Document", "Pane", "Group", "Custom", "List", "Tree", "Table", "DataGrid",
+}
+_CHROME_NAMES = {
+    "minimize", "maximize", "restore", "system", "line up", "line down",
+    "page up", "page down", "position", "scroll left", "scroll right",
+}
+_CHROME_AUTOMATION_IDS = {
+    "upbutton", "downbutton", "downpagebutton", "scrollbarthumb",
+}
+_PRIMARY_ACTION_RE = re.compile(
+    r"^(next|continue|submit|check|finish|done|save|apply|ok|confirm|allow|"
+    r"accept|start|begin|send|sign in|log in|login|proceed)\b",
+    re.IGNORECASE,
+)
+_SECONDARY_ACTION_RE = re.compile(
+    r"^(back|previous|prev|cancel|close|skip|not now|later|review|edit|"
+    r"change|choose|select)\b",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_ACTION_RE = re.compile(
+    r"^(delete|remove|discard|reset|clear|uninstall|erase|deactivate)\b",
+    re.IGNORECASE,
+)
+
 
 def _uia_desktop():
     from pywinauto import Desktop
@@ -914,6 +953,21 @@ def _element_rect(control) -> tuple[int, int, int, int]:
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
 
+def _control_scrollable(control) -> bool:
+    """Whether a control has a scrollable range left on either axis."""
+    try:
+        pattern = control.iface_scroll
+        vertical = bool(pattern.CurrentVerticallyScrollable) and (
+            float(pattern.CurrentVerticalViewSize) < 99.5
+        )
+        horizontal = bool(pattern.CurrentHorizontallyScrollable) and (
+            float(pattern.CurrentHorizontalViewSize) < 99.5
+        )
+        return vertical or horizontal
+    except Exception:
+        return False
+
+
 def _build_ui_snapshot(window: str = "", max_items: int = 120) -> dict:
     """Walk the accessibility tree once, assign eN ids, cache the wrappers."""
     _UI_CACHE["at"] = 0.0
@@ -933,7 +987,7 @@ def _build_ui_snapshot(window: str = "", max_items: int = 120) -> dict:
     except Exception as exc:
         return {"error": f"could not attach to {target_info['title']!r}: {type(exc).__name__}: {exc}"}
 
-    max_items = max(10, min(int(max_items), 400))
+    max_items = max(10, min(int(max_items), 1200))
     rows: list[str] = []
     items: dict[str, dict] = {}
     truncated = False
@@ -960,7 +1014,10 @@ def _build_ui_snapshot(window: str = "", max_items: int = 120) -> dict:
                         continue
                 automation_id = _automation_id(control)
                 if not label and not automation_id and kind not in _INTERACTIVE:
-                    continue
+                    # Anonymous layout panes are normally noise, but a scrollable
+                    # one is a discovery target: keep it so explore can scan it.
+                    if kind not in {"Pane", "Group", "Custom"} or not _control_scrollable(control):
+                        continue
                 eid = f"e{len(rows) + 1}"
                 items[eid] = {
                     "id": eid,
@@ -1283,6 +1340,77 @@ def _element_visible(item: dict) -> bool:
     )
 
 
+def _scrollable_ancestor(item: dict):
+    """Nearest ancestor with a usable ScrollPattern, if any."""
+    try:
+        parent = item["control"].parent()
+    except Exception:
+        return None
+    for _ in range(8):
+        if parent is None:
+            break
+        if _control_scrollable(parent):
+            return parent
+        try:
+            parent = parent.parent()
+        except Exception:
+            return None
+    return None
+
+
+def _scrollable_ancestor_rect(item: dict) -> tuple[int, int, int, int] | None:
+    """Viewport rectangle of the nearest scrollable ancestor, if any."""
+    parent = _scrollable_ancestor(item)
+    if parent is None:
+        return None
+    try:
+        rect = parent.rectangle()
+        return (
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        )
+    except Exception:
+        return None
+
+
+def _parent_control_type(control) -> str:
+    """Control type of the direct UIA parent, or "" when unavailable."""
+    try:
+        parent = control.parent()
+        if parent is None:
+            return ""
+        return parent.element_info.control_type or ""
+    except Exception:
+        return ""
+
+
+def _item_offscreen(item: dict) -> bool:
+    """Whether a control is outside the window or clipped by a scroll pane.
+
+    UIA's ``is_visible`` is true for WinForms children that are scrolled out of
+    a panel, so geometry against the nearest scrollable ancestor is the reliable
+    signal. This is what lets explore label below-fold controls and lets
+    click_element auto-scroll them.
+    """
+    if not _element_visible(item):
+        return True
+    if _probe(item["control"], "is_visible") is False:
+        return True
+    viewport = _scrollable_ancestor_rect(item)
+    if viewport is None:
+        return False
+    try:
+        left, top, width, height = _element_rect(item["control"])
+    except Exception:
+        left, top, width, height = item["rect"]
+    center_x = left + max(1, width) // 2
+    center_y = top + max(1, height) // 2
+    vx, vy, vw, vh = viewport
+    return not (vx <= center_x < vx + vw and vy <= center_y < vy + vh)
+
+
 def _item_container(item: dict):
     """Nearest List/Tree/Table/DataGrid around an element (or the element itself)."""
     try:
@@ -1367,7 +1495,7 @@ def _wheel_to_item(item: dict) -> bool:
                     if not _set_scroll_percent(pattern, percent):
                         break
                     time.sleep(0.2)
-                    if _element_visible(item):
+                    if not _item_offscreen(item):
                         return True
         except Exception:
             pass
@@ -1397,43 +1525,109 @@ def _wheel_to_item(item: dict) -> bool:
         for _ in range(40):
             pyautogui.scroll(direction * 3, x=center_x, y=center_y)
             time.sleep(0.12)
-            if _element_visible(item):
+            if not _item_offscreen(item):
                 return True
         direction = -direction
     return False
 
 
+def _scroll_pattern_to_item(item: dict) -> bool:
+    """Reveal a control by stepping its nearest scrollable ancestor's pattern.
+
+    This is the fallback for panels and browser documents where
+    ``ScrollItem`` is unsupported. It moves one viewport at a time toward the
+    target and stops as soon as geometry says the control is inside the pane.
+    """
+    container = _scrollable_ancestor(item)
+    if container is None:
+        return False
+    pattern = _scroll_pattern(container)
+    if pattern is None:
+        return False
+    try:
+        vx, vy, vw, vh = _element_rect(container)
+    except Exception:
+        return False
+    if vw <= 0 or vh <= 0:
+        return False
+
+    for _ in range(8):
+        if not _item_offscreen(item):
+            return True
+        try:
+            left, top, width, height = _element_rect(item["control"])
+        except Exception:
+            left, top, width, height = item["rect"]
+        center_x = left + max(1, width) // 2
+        center_y = top + max(1, height) // 2
+        moved = False
+        try:
+            if pattern.CurrentVerticallyScrollable:
+                view = float(pattern.CurrentVerticalViewSize)
+                view = view if 0 < view <= 100 else 10.0
+                current = float(pattern.CurrentVerticalScrollPercent)
+                current = 0.0 if current < 0 else current
+                direction = -1 if center_y < vy else (1 if center_y >= vy + vh else 0)
+                if direction:
+                    step = max(4.0, min(40.0, view * 0.8))
+                    new = max(0.0, min(100.0, current + direction * step))
+                    if abs(new - current) >= 0.5 and _set_scroll_percent(pattern, new):
+                        moved = True
+                        time.sleep(0.2)
+            if not moved and pattern.CurrentHorizontallyScrollable:
+                view = float(pattern.CurrentHorizontalViewSize)
+                view = view if 0 < view <= 100 else 10.0
+                current = float(pattern.CurrentHorizontalScrollPercent)
+                current = 0.0 if current < 0 else current
+                direction = -1 if center_x < vx else (1 if center_x >= vx + vw else 0)
+                if direction:
+                    step = max(4.0, min(40.0, view * 0.8))
+                    new = max(0.0, min(100.0, current + direction * step))
+                    if abs(new - current) >= 0.5 and _set_scroll_percent(
+                        pattern, new, horizontal=True
+                    ):
+                        moved = True
+                        time.sleep(0.2)
+        except Exception:
+            return False
+        if not moved:
+            break
+    return not _item_offscreen(item)
+
+
 def _scroll_into_view(item: dict) -> bool:
     """Ask UI Automation (or the container's ScrollPattern) to reveal a control."""
     control = item["control"]
-    if _element_visible(item):
+    if not _item_offscreen(item):
         return True
     method = getattr(control, "scroll_into_view", None)
     if callable(method):
         try:
             method()
             time.sleep(0.15)
-            if _element_visible(item):
+            if not _item_offscreen(item):
                 return True
         except Exception:
             pass
     try:
         control.iface_scrollitem.ScrollIntoView()
         time.sleep(0.15)
-        if _element_visible(item):
+        if not _item_offscreen(item):
             return True
     except Exception:
         pass
+    if _scroll_pattern_to_item(item):
+        return True
     return _wheel_to_item(item)
 
 
 def _ensure_element_visible(item: dict) -> tuple[bool, str]:
     """Return (visible, note). Auto-scrolls once when the control is off-screen."""
-    if _element_visible(item):
+    if not _item_offscreen(item):
         return True, ""
     if _scroll_into_view(item):
         time.sleep(0.25)
-        if _element_visible(item):
+        if not _item_offscreen(item):
             return True, " (scrolled into view)"
     try:
         left, top, width, height = _element_rect(item["control"])
@@ -2634,6 +2828,456 @@ def _focus_item_window(item: dict) -> tuple[bool, str]:
     )
 
 
+def _clean_label(value: str) -> str:
+    text = str(value or "").replace("&", "").replace("\u2026", "...")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _item_key(item: dict) -> tuple[str, str, str]:
+    return (
+        item["type"],
+        _clean_label(item["name"]).casefold(),
+        str(item.get("automation_id", "")).casefold(),
+    )
+
+
+def _action_rank(name: str) -> int:
+    text = _clean_label(name).casefold()
+    if _PRIMARY_ACTION_RE.match(text):
+        return 0
+    if _DESTRUCTIVE_ACTION_RE.match(text):
+        return 2
+    if _SECONDARY_ACTION_RE.match(text):
+        return 1
+    return 3
+
+
+def _scroll_state(item: dict) -> dict | None:
+    """Current scroll position/view size for a scrollable control."""
+    pattern = _scroll_pattern(item["control"])
+    if pattern is None:
+        return None
+    try:
+        vertical = bool(pattern.CurrentVerticallyScrollable)
+        horizontal = bool(pattern.CurrentHorizontallyScrollable)
+        vertical_percent = float(pattern.CurrentVerticalScrollPercent)
+        vertical_view = float(pattern.CurrentVerticalViewSize)
+        horizontal_percent = float(pattern.CurrentHorizontalScrollPercent)
+        horizontal_view = float(pattern.CurrentHorizontalViewSize)
+    except Exception:
+        return None
+    if vertical and vertical_view >= 99.5:
+        vertical = False
+    if horizontal and horizontal_view >= 99.5:
+        horizontal = False
+    if not vertical and not horizontal:
+        return None
+    return {
+        "pattern": pattern,
+        "vertical": vertical,
+        "horizontal": horizontal,
+        "vertical_percent": 0.0 if vertical_percent < 0 else vertical_percent,
+        "vertical_view": max(1.0, min(100.0, vertical_view)),
+        "horizontal_percent": 0.0 if horizontal_percent < 0 else horizontal_percent,
+        "horizontal_view": max(1.0, min(100.0, horizontal_view)),
+    }
+
+
+def _scroll_priority(item: dict) -> int:
+    return 0 if item["type"] in {"Document", "Pane", "Group", "Custom"} else 1
+
+
+def _control_tags(item: dict) -> list[str]:
+    """Compact state tags for the explore report."""
+    tags: list[str] = []
+    if item["type"] in _ACTION_TYPES:
+        rank = _action_rank(item["name"])
+        if rank == 0:
+            tags.append("primary")
+        elif rank == 1:
+            tags.append("secondary")
+        elif rank == 2:
+            tags.append("destructive")
+    if _element_enabled(item) is False:
+        tags.append("disabled")
+    control = item["control"]
+    checked = _probe(control, "is_checked")
+    if checked is None:
+        toggle = _probe(control, "get_toggle_state")
+        if toggle == 1:
+            checked = True
+        elif toggle == 0:
+            checked = False
+        elif toggle == 2:
+            tags.append("mixed")
+    if checked is None and item["type"] in {"CheckBox", "RadioButton"}:
+        selected = _probe(control, "is_selected")
+        if selected is not None:
+            checked = bool(selected)
+    if checked is True:
+        tags.append("checked")
+    elif checked is False and item["type"] in {"CheckBox", "RadioButton"}:
+        tags.append("unchecked")
+    selected = _probe(control, "is_selected")
+    if selected and item["type"] not in {"CheckBox", "RadioButton"}:
+        tags.append("selected")
+    if _probe(control, "has_keyboard_focus") is True:
+        tags.append("focused")
+    if item["type"] in {"Edit", "ComboBox"}:
+        value = _clean_label(_control_value(control))
+        if value and value.casefold() != _clean_label(item["name"]).casefold():
+            tags.append(f"value={value[:60]!r}")
+    return tags
+
+
+def _format_item(item: dict, tags: list[str] | None = None) -> str:
+    label = _clean_label(item["name"]) or str(item.get("automation_id", "")) or item["type"]
+    suffix = f" [{', '.join(tags)}]" if tags else ""
+    return f"{item['id']} {item['type']} {label!r}{suffix}"
+
+
+def _scan_scrollables(
+    target: str,
+    scrollables: list[tuple[dict, dict]],
+    max_items: int,
+    max_screens: int,
+    deadline: float,
+) -> tuple[dict, list[str], bool]:
+    """Scroll each vertical pane through its range, collecting new controls.
+
+    The original scroll position is restored in a finally block, so a failed
+    scan cannot leave the user's window at the bottom.
+    """
+    revealed: dict[tuple[str, str, str], dict] = {}
+    notes: list[str] = []
+    timed_out = False
+
+    for item, state in scrollables:
+        if not state["vertical"]:
+            continue
+        if time.monotonic() > deadline:
+            timed_out = True
+            notes.append("scan stopped at the time budget")
+            break
+        label = _clean_label(item["name"]) or str(item.get("automation_id", "")) or item["type"]
+        original = state["vertical_percent"]
+        view = max(5.0, state["vertical_view"])
+        steps = min(max_screens, max(2, int(100.0 / view) + 1))
+        moved = False
+        try:
+            for index in range(steps):
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    notes.append(f"scan of {label!r} stopped at the time budget")
+                    break
+                percent = 100.0 * index / max(1, steps - 1)
+                if not _set_scroll_percent(state["pattern"], percent):
+                    notes.append(f"could not move {label!r} to {percent:.0f}%")
+                    break
+                moved = True
+                time.sleep(0.25)
+                step = _build_ui_snapshot(target, max_items)
+                if "error" in step:
+                    notes.append(f"scan of {label!r} failed: {step['error'][:80]}")
+                    break
+                for found in step["items"].values():
+                    revealed.setdefault(_item_key(found), found)
+        finally:
+            if moved:
+                if _set_scroll_percent(state["pattern"], original):
+                    notes.append(f"restored {label!r} to {original:.0f}%")
+                else:
+                    notes.append(f"could not restore {label!r} to {original:.0f}%")
+    return revealed, notes, timed_out
+
+
+@mcp.tool()
+@_safe
+def explore(
+    window: str = "",
+    scan_below_fold: bool = True,
+    max_items: int = 600,
+    max_screens: int = 5,
+    timeout: float = 15.0,
+) -> str:
+    """Map a window in one call: scrollables, actions, inputs, text, next step.
+
+    This is the discovery tool for an unfamiliar app or a multi-step flow. It
+    walks the accessibility tree, finds scrollable panes, optionally scans them
+    to reveal below-fold controls, and restores the original scroll position.
+    It then returns visible and off-screen actions (ranked primary/secondary/
+    destructive), input state, readable text, and a likely next action. The eN
+    ids are from the final snapshot and work with click_element and friends.
+    Read-only and paused sessions never scroll; they return the visible map only.
+    Use snapshot instead when you need pixels.
+    """
+    max_items = max(100, min(int(max_items), 1200))
+    max_screens = max(2, min(int(max_screens), 6))
+    timeout = max(3.0, min(float(timeout), 30.0))
+    deadline = time.monotonic() + timeout
+
+    result = _build_ui_snapshot(window, max_items)
+    if "error" in result:
+        return "explore: " + result["error"]
+    target = (window or result["window"]).strip()
+
+    scrollables: list[tuple[dict, dict]] = []
+    for item in result["items"].values():
+        if item["type"] not in _SCROLLABLE_TYPES:
+            continue
+        state = _scroll_state(item)
+        if state is not None:
+            scrollables.append((item, state))
+    scrollables.sort(
+        key=lambda pair: (
+            _scroll_priority(pair[0]),
+            -(pair[0]["rect"][2] * pair[0]["rect"][3]),
+            pair[0]["rect"][1],
+            pair[0]["rect"][0],
+        )
+    )
+
+    scan_notes: list[str] = []
+    revealed: dict[tuple[str, str, str], dict] = {}
+    if scan_below_fold:
+        read_only = _read_only()
+        if read_only or _PAUSED:
+            scan_notes.append(
+                "below-fold scan skipped: "
+                + ("read-only session" if read_only else "automation is paused")
+            )
+        else:
+            scan_targets = [pair for pair in scrollables if pair[1]["vertical"]][:3]
+            revealed, scan_notes, timed_out = _scan_scrollables(
+                target, scan_targets, max_items, max_screens, deadline
+            )
+            if timed_out:
+                scan_notes.append("results are partial; raise timeout for a fuller scan")
+    else:
+        scan_notes.append("below-fold scan disabled")
+
+    final = _build_ui_snapshot(target, max_items)
+    if "error" in final:
+        return "explore: " + final["error"]
+    if final["hwnd"] != result["hwnd"]:
+        scan_notes.append("the target window changed during the scan; showing the new window")
+
+    by_key: dict[tuple[str, str, str], dict] = {}
+    for item in final["items"].values():
+        by_key.setdefault(_item_key(item), item)
+    final_keys = set(by_key)
+
+    offscreen_cache: dict[str, bool] = {}
+
+    def offscreen(item: dict) -> bool:
+        if item["id"] not in offscreen_cache:
+            offscreen_cache[item["id"]] = _item_offscreen(item)
+        return offscreen_cache[item["id"]]
+
+    actions: list[tuple[int, bool, dict]] = []
+    inputs: list[tuple[int, bool, dict]] = []
+    for item in by_key.values():
+        name = _clean_label(item["name"])
+        automation = str(item.get("automation_id", "")).casefold()
+        if item["type"] in _ACTION_TYPES:
+            if not name and not automation:
+                continue
+            if item["type"] == "Button" and _parent_control_type(item["control"]) == "ComboBox":
+                continue
+            if item["type"] == "Button" and (
+                automation in _CHROME_AUTOMATION_IDS
+                or name.casefold() in _CHROME_NAMES
+                or (
+                    name.casefold() in {"close", "minimize", "maximize", "restore"}
+                    and item["rect"][1] <= final["rect"][1] + 50
+                )
+            ):
+                continue
+            if item["type"] == "MenuItem" and name.casefold() == "system":
+                continue
+            actions.append((_action_rank(name), offscreen(item), item))
+        elif item["type"] in _INPUT_TYPES:
+            if not name and not automation:
+                continue
+            inputs.append((_INPUT_TYPES_ORDER.get(item["type"], 9), offscreen(item), item))
+
+    def action_sort(row: tuple[int, bool, dict]) -> tuple:
+        rank, _off, item = row
+        return (
+            rank,
+            _ACTION_KIND_ORDER.get(item["type"], 3),
+            _clean_label(item["name"]).casefold(),
+            item["rect"][1],
+            item["rect"][0],
+        )
+
+    def trim_actions(rows: list[tuple[int, bool, dict]]) -> list[tuple[int, bool, dict]]:
+        """Cap the list but never let list/tree rows crowd out real buttons."""
+        trimmed: list[tuple[int, bool, dict]] = []
+        data_items = 0
+        for row in rows:
+            if row[2]["type"] in _DATA_ITEM_TYPES:
+                if data_items >= 5:
+                    continue
+                data_items += 1
+            trimmed.append(row)
+            if len(trimmed) >= 20:
+                break
+        return trimmed
+
+    actions.sort(key=action_sort)
+    visible_actions = trim_actions([row for row in actions if not row[1]])
+    offscreen_actions = trim_actions([row for row in actions if row[1]])
+    inputs.sort(key=lambda row: (row[0], row[1], row[2]["rect"][1], row[2]["rect"][0]))
+    inputs = inputs[:15]
+
+    action_labels = {
+        _clean_label(item["name"]).casefold()
+        for item in by_key.values()
+        if item["type"] in _ACTION_TYPES
+        or item["type"] in _INPUT_TYPES
+        or item["type"] in _DATA_ITEM_TYPES
+    }
+    texts: list[tuple[bool, int, int, str]] = []
+    seen_text: set[str] = set()
+    for item in by_key.values():
+        if item["type"] not in {"Text", "Document"}:
+            continue
+        text = _clean_label(item["name"])
+        if not (8 <= len(text) <= 300):
+            continue
+        key = text.casefold()
+        if key in seen_text or key in action_labels:
+            continue
+        seen_text.add(key)
+        texts.append((offscreen(item), item["rect"][1], item["rect"][0], text))
+    texts.sort(key=lambda row: (row[0], row[1], row[2]))
+    texts = texts[:10]
+
+    focus_item = None
+    for item in by_key.values():
+        if _probe(item["control"], "has_keyboard_focus") is True:
+            focus_item = item
+            break
+
+    def first_enabled(rows: list[tuple[int, bool, dict]]) -> dict | None:
+        for _rank, _off, item in rows:
+            if _element_enabled(item) is not False:
+                return item
+        return None
+
+    suggested = (
+        first_enabled([row for row in visible_actions if row[0] == 0])
+        or first_enabled([row for row in visible_actions if row[0] == 1])
+        or first_enabled([row for row in offscreen_actions if row[0] == 0])
+        or first_enabled(visible_actions)
+    )
+
+    lines: list[str] = []
+    header = (
+        f"window: {final['window']!r} hwnd={final['hwnd']} "
+        f"rect={final['rect']} controls={final['count']}"
+    )
+    if final.get("truncated"):
+        header += f" (truncated at {max_items})"
+    lines.append(header)
+    if focus_item is not None:
+        lines.append(f"focus: {_format_item(focus_item, _control_tags(focus_item))}")
+
+    lines.append("scrollables:")
+    if scrollables:
+        for item, state in scrollables:
+            label = _clean_label(item["name"]) or str(item.get("automation_id", "")) or item["type"]
+            parts = []
+            if state["vertical"]:
+                parts.append(
+                    f"vertical {state['vertical_percent']:.0f}% "
+                    f"(view {state['vertical_view']:.0f}%)"
+                )
+            if state["horizontal"]:
+                parts.append(
+                    f"horizontal {state['horizontal_percent']:.0f}% "
+                    f"(view {state['horizontal_view']:.0f}%)"
+                )
+            lines.append(f"  - {label!r} {item['type']}: {', '.join(parts)}")
+    else:
+        lines.append("  (none)")
+
+    def add_action_section(title: str, rows: list[tuple[int, bool, dict]]) -> None:
+        lines.append(title)
+        if not rows:
+            lines.append("  (none)")
+            return
+        for _rank, off, item in rows:
+            tags = _control_tags(item)
+            if off:
+                tags.append("off-screen")
+            lines.append("  " + _format_item(item, tags))
+
+    add_action_section("actions (visible):", visible_actions)
+    add_action_section("actions (off-screen / below fold):", offscreen_actions)
+
+    lines.append("inputs:")
+    if inputs:
+        for _order, off, item in inputs:
+            tags = _control_tags(item)
+            if off:
+                tags.append("off-screen")
+            lines.append("  " + _format_item(item, tags))
+    else:
+        lines.append("  (none)")
+
+    lines.append("text:")
+    if texts:
+        for off, _top, _left, text in texts:
+            lines.append("  - " + text + (" [off-screen]" if off else ""))
+    else:
+        lines.append("  (none)")
+
+    if suggested is not None:
+        tags = _control_tags(suggested)
+        suffix = " (off-screen; scroll first)" if _item_offscreen(suggested) else ""
+        lines.append(f"suggested: {_format_item(suggested, tags)}{suffix}")
+    else:
+        lines.append("suggested: none; inspect with snapshot or find_elements")
+
+    revealed_only = [
+        item
+        for key, item in revealed.items()
+        if key not in final_keys
+        and (
+            item["type"] in _INPUT_TYPES
+            or (item["type"] in _ACTION_TYPES and _action_rank(item["name"]) <= 1)
+        )
+    ]
+    if revealed_only:
+        lines.append("revealed only while scrolling (scroll the pane and re-run explore for ids):")
+        for item in revealed_only[:8]:
+            label = _clean_label(item["name"]) or item["type"]
+            lines.append(f"  - {item['type']} {label!r}")
+
+    if scan_notes:
+        lines.append("notes:")
+        for note in scan_notes:
+            lines.append("  - " + note)
+    if final.get("truncated"):
+        lines.append(
+            f"  - control tree truncated at {max_items}; use find_elements to target "
+            "a known control or raise max_items"
+        )
+    if not actions and not inputs:
+        lines.append(
+            "  - no actionable controls found; try snapshot for pixels or find_text "
+            "when OCR is available"
+        )
+
+    lines.append(
+        "ids are from this final snapshot; use click_element/invoke_element/"
+        "set_element_text/read_element. For pixels, call snapshot."
+    )
+    return "\n".join(lines)
+
+
 @mcp.tool()
 @_safe
 def drag_element(
@@ -2888,7 +3532,7 @@ def scroll_into_view(target: str, window: str = "") -> str:
     item, error = _resolve_element(target, window)
     if item is None:
         return f"failed: {error}"
-    if _element_visible(item):
+    if not _item_offscreen(item):
         left, top, width, height = _element_rect(item["control"])
         return (
             f"{item['name']!r} ({item['type']}) is already visible at "
@@ -2903,7 +3547,7 @@ def scroll_into_view(target: str, window: str = "") -> str:
     left, top, width, height = _element_rect(item["control"])
     return (
         f"scrolled {item['name']!r} ({item['type']}) into view at "
-        f"({left},{top},{width},{height}); visible={_element_visible(item)}"
+        f"({left},{top},{width},{height}); visible={not _item_offscreen(item)}"
     )
 
 

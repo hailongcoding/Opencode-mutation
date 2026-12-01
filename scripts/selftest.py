@@ -57,13 +57,14 @@ EXPECTED_TOOLS = {
     "screenshot", "screen_info", "click", "move", "drag", "drag_element", "scroll",
     "type_text", "press_keys", "key_down", "key_up", "hold_key", "mouse_button",
     "clipboard", "list_windows", "focus_window", "close_window", "launch", "wait",
-    "ui_tree", "snapshot", "find_elements", "click_element", "invoke_element",
-    "set_element_text", "read_element", "wait_for_window", "wait_for_element",
-    "window_action", "runtime_status", "scroll_into_view", "get_element_state",
-    "read_table", "select_element", "menu", "file_dialog", "find_text",
-    "click_text", "highlight_element", "wait_for_idle", "wait_for_change",
-    "pause", "release_all",
+    "ui_tree", "snapshot", "explore", "find_elements", "click_element",
+    "invoke_element", "set_element_text", "read_element", "wait_for_window",
+    "wait_for_element", "window_action", "runtime_status", "scroll_into_view",
+    "get_element_state", "read_table", "select_element", "menu", "file_dialog",
+    "find_text", "click_text", "highlight_element", "wait_for_idle",
+    "wait_for_change", "pause", "release_all",
 }
+EXPECTED_TOOL_COUNT = 44
 
 # The computer-use grant must not become a shell/git/process-admin grant. The
 # launcher's auto-update is not callable from the model; keep it that way.
@@ -245,8 +246,14 @@ async def main() -> int:
             missing = sorted(EXPECTED_TOOLS - set(tools))
             record(
                 "tools registered",
-                not missing,
-                f"{len(tools)} tools" + (f"; missing: {', '.join(missing)}" if missing else ""),
+                not missing and len(tools) == EXPECTED_TOOL_COUNT,
+                f"{len(tools)} tools"
+                + (f"; missing: {', '.join(missing)}" if missing else "")
+                + (
+                    f"; expected {EXPECTED_TOOL_COUNT}"
+                    if len(tools) != EXPECTED_TOOL_COUNT
+                    else ""
+                ),
             )
             exposed = sorted(FORBIDDEN_TOOLS & set(tools))
             record(
@@ -613,6 +620,70 @@ async def main() -> int:
                         and re.search(r"\be\d+\b", tree_text) is not None,
                         tree_text.splitlines()[0][:90] if tree_text else "no text",
                     )
+
+                    explored, _ = await call(
+                        session, "explore", window=uia_title,
+                        scan_below_fold=True, max_items=600, max_screens=3,
+                    )
+                    visible_part, _, below_part = explored.partition(
+                        "actions (off-screen / below fold):"
+                    )
+                    record(
+                        "explore (state map)",
+                        "ExplorePanel" in explored
+                        and "Question: Which planet" in explored
+                        and "actions (visible):" in explored
+                        and "actions (off-screen / below fold):" in explored,
+                        explored.splitlines()[0][:100] if explored else "no text",
+                    )
+                    record(
+                        "explore (below-fold scan)",
+                        "Next Step" in below_part
+                        and "Submit Answer" in below_part
+                        and "Next Step" not in visible_part
+                        and "restored" in explored,
+                        next(
+                            (line for line in below_part.splitlines() if "Next Step" in line),
+                            "missing",
+                        )[:100],
+                    )
+                    record(
+                        "explore (ranking + disabled)",
+                        "[primary" in below_part and "disabled" in below_part,
+                        next(
+                            (line for line in below_part.splitlines() if "Submit Answer" in line),
+                            "missing",
+                        )[:100],
+                    )
+                    record(
+                        "explore (inputs + text)",
+                        re.search(r"RadioButton 'Saturn'.*checked", explored) is not None
+                        and "Which planet" in explored,
+                        next(
+                            (line for line in explored.splitlines() if "Saturn" in line),
+                            "missing",
+                        )[:100],
+                    )
+                    explore_id = re.search(
+                        r"(e\d+)\s+Button\s+'Check Answer'", explored
+                    )
+                    if explore_id:
+                        clicked_explore, _ = await call(
+                            session, "click_element", target=explore_id.group(1),
+                            window=uia_title,
+                        )
+                        explore_state = await wait_state(uia_state, "explore-check", 5)
+                        record(
+                            "explore id is actionable",
+                            clicked_explore.startswith("clicked")
+                            and "explore-check" in explore_state,
+                            clicked_explore[:100],
+                        )
+                    else:
+                        record(
+                            "explore id is actionable", False,
+                            "no Check Answer id in the report",
+                        )
 
                     disabled_find, _ = await call(
                         session, "find_elements", query="DisabledButton",
@@ -1245,6 +1316,18 @@ async def main() -> int:
                     )
 
                     paused, _ = await call(session, "pause", action="on")
+                    paused_explore, _ = await call(
+                        session, "explore", window=uia_title, scan_below_fold=True
+                    )
+                    record(
+                        "pause allows explore without scanning",
+                        "scan skipped: automation is paused" in paused_explore
+                        and "actions (visible):" in paused_explore,
+                        next(
+                            (line for line in paused_explore.splitlines() if "scan skipped" in line),
+                            "missing",
+                        )[:100],
+                    )
                     paused_failures = []
                     for tool, args in MUTATING_CALLS.items():
                         reply, _ = await call(session, tool, **args)
@@ -1358,6 +1441,16 @@ async def main() -> int:
                 not allowed.startswith("BLOCKED")
                 and allowed.startswith("find_elements:"),
                 allowed[:90],
+            )
+
+            ro_explore, _ = await call(
+                session, "explore", window="__missing_window__"
+            )
+            record(
+                "read-only explore allowed",
+                not ro_explore.startswith("BLOCKED")
+                and ro_explore.startswith("explore:"),
+                ro_explore[:90],
             )
 
             clipboard_get, _ = await call(session, "clipboard", action="get")

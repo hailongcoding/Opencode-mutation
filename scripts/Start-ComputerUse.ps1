@@ -53,8 +53,9 @@
     the private Python and Python packages unless a working .runtime is included.
 
 .PARAMETER ReadOnly
-    Start with inspection tools only (snapshot, tree, screenshots, reads, waits).
-    Every mouse, keyboard, window and launch action is blocked by the MCP server.
+    Start with inspection tools only (explore, snapshot, tree, screenshots, reads,
+    waits). Every mouse, keyboard, window and launch action is blocked by the MCP
+    server.
 
 .PARAMETER NoUpdate
     Skip the startup check for newer commits on GitHub. Auto-update only
@@ -1151,7 +1152,7 @@ if ($PrintConfig) {
 # ------------------------------------------------------------------- launching
 if ($readOnlyMode) {
     Write-Ok "Native computer use attached for this session in READ-ONLY mode."
-    Write-Step "Inspection only: snapshot/tree/screenshots/reads/waits; actions are blocked."
+    Write-Step "Inspection only: explore/snapshot/tree/screenshots/reads/waits; actions are blocked."
 } else {
     Write-Ok "Native computer use attached for this session (UI Automation + screen/mouse/keyboard)."
 }

@@ -192,6 +192,8 @@ try {
     )
     Check "agent guide explores and finishes" (
         $guideText -match 'Explore, hypothesize, and finish' -and
+        $guideText -match '`explore`' -and
+        $guideText -match 'below-fold' -and
         $guideText -match 'hypothesis' -and
         $guideText -match 'scroll_into_view' -and
         $guideText -match 'quizzes'

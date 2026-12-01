@@ -19,7 +19,8 @@ then act on them by id/name instead of guessing pixels.
 
 | Tool | What it does |
 | --- | --- |
-| `snapshot` | **Start here.** One call returns the active window, its accessible tree with `eN` ids, and a screenshot. `annotate=true` draws numbered boxes on the image (Set-of-Mark), and controls whose stable automation id differs from their visible label show it as `#AutomationId` |
+| `explore` | **Best first call for an unfamiliar or multi-step window.** Maps scrollable panes, visible and below-fold actions (ranked primary/secondary/destructive), inputs and their checked/value state, readable text, and a likely next action. It scans panes and restores the original scroll position; read-only and paused sessions never scroll. The returned `eN` ids work with the element tools |
+| `snapshot` | **Use when you need pixels or spatial layout.** One call returns the active window, its accessible tree with `eN` ids, and a screenshot. `annotate=true` draws numbered boxes on the image (Set-of-Mark), and controls whose stable automation id differs from their visible label show it as `#AutomationId` |
 | `ui_tree`, `find_elements` | Text-only tree and cheap name/type/automation-id search; results carry the same `eN` ids and bounds |
 | `click_element`, `invoke_element` | Click or invoke a control by id (`e12`), name (`"Save"`) or automation id; `click_element` accepts `modifiers="ctrl+shift"`, and `invoke_element` uses UI Automation without moving the mouse |
 | `drag_element` | Drag from one element to another by id/name (file moves, list/tree reordering), with a guaranteed mouse release |
@@ -44,8 +45,8 @@ then act on them by id/name instead of guessing pixels.
 
 Controls are matched by **accessible name, stable automation id, or `eN` id**, so a
 field whose visible label differs from its automation id can still be targeted
-directly. `snapshot(annotate=true)` is useful when the model needs to reason about
-spatial layout; the text tree remains the cheaper default.
+directly. `explore` is the cheapest way to find the next action; `snapshot(annotate=true)`
+is useful when the model needs to reason about spatial layout.
 
 Multi-monitor is handled natively: `screen_info` shows the physical layout
 (`x,y,width,height`; primary first), `screenshot(monitor=0|1|...|-1)` picks a
@@ -78,9 +79,9 @@ matter which project folder you launched from. The guide tells the model to:
   and bulk or API-driven work;
 - not force the MCP on non-GUI tasks, and not reflexively write COM/RPA scripts
   for GUI tasks;
-- explore an unfamiliar app with a short bounded reconnaissance — snapshot,
-  search, scroll, tabs, overflow menus, keyboard focus — then form a hypothesis,
-  act, and verify;
+- explore an unfamiliar app with a short bounded reconnaissance — `explore` for
+  a state map and below-fold scan, snapshot/search for detail, tabs, overflow
+  menus, keyboard focus — then form a hypothesis, act, and verify;
 - continue quizzes, forms, wizards, and other multi-step flows to completion
   instead of stopping at the first obstacle;
 - build a one-off presentation in the app UI (the guide includes a PowerPoint
@@ -93,7 +94,7 @@ The guide is intentionally not “MCP at all costs.” It says to use the native
 tools when they are the best route, and normal tools when they are better.
 
 This is guidance, not enforcement: the MCP server still owns the hard limits
-(43 tools, read-only mode, launcher lease, audit log). To check that the guide
+(44 tools, read-only mode, launcher lease, audit log). To check that the guide
 and MCP entry are injected without launching OpenCode:
 
 ```powershell
@@ -233,7 +234,7 @@ $env:COMPUTER_USE_READ_ONLY = "1"; .\Computer-Use.cmd pair
 ```
 
 The MCP server enforces the policy itself, not just the prompt. It allows
-`snapshot`, `ui_tree`, `find_elements`, `screenshot`, `read_element`,
+`explore`, `snapshot`, `ui_tree`, `find_elements`, `screenshot`, `read_element`,
 `get_element_state`, `read_table`, `find_text`, `list_windows`, `wait_for_window`,
 `wait_for_element`, `wait_for_idle`, `wait_for_change`, `wait`, `highlight_element`,
 `screen_info`, `runtime_status`, `pause`, `release_all`, and
@@ -272,7 +273,7 @@ switches:
 | Switch | Effect |
 | --- | --- |
 | `-Reinstall` | Wipe and rebuild `.runtime\venv` |
-| `-SelfTest` | Check the whole native surface without launching OpenCode: 43 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, element actions on a throwaway WinForms harness (no localized system dialogs), tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
+| `-SelfTest` | Check the whole native surface without launching OpenCode: 44 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, below-fold `explore` discovery on a scrollable WinForms harness (no localized system dialogs), element actions, tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
 | `-NoUpdate` | Skip the GitHub auto-update check for this run |
 | `-PrintConfig` | Print the session-only OpenCode config as JSON and exit; the token is redacted, so you can verify the MCP entry and injected agent guide |
 | `-PrepareVendor` | Copy portable OpenCode + uv into `vendor\` (toolchain only; Python and packages are still downloaded on first run) |
@@ -442,10 +443,11 @@ background process after detach.
 | `file_dialog` fills the box but the dialog stays open | Pass `window=<exact title>`; the tool prefers the default button (automation id 1) over the split-button drop-down, and reports the method it used |
 | `read_table` returns no rows | Pass `target=<list/grid element>` explicitly and raise `max_rows`; virtualized rows may need `scroll(target=..., amount=...)` first |
 | `scroll_into_view` cannot find a far row | Scroll the container with `scroll(target=..., amount=...)` until the row is exposed, then call `scroll_into_view`; some apps only materialize visible rows |
+| `explore` finds no below-fold actions | The pane may expose no `ScrollPattern`, or it is canvas/Electron content. Use `screenshot` + `scroll(x=..., y=...)` and re-snapshot. Read-only and paused sessions intentionally skip the scan |
 | Clicks land slightly off | Screenshots are scaled; always click using coordinates from the most recent `screenshot`, and capture the monitor that holds the target window |
 | `snapshot`/`ui_tree` shows no controls | That app exposes no useful UI Automation tree (some games, some Tk/Electron builds). Use `screenshot` + `click`/`type_text` instead |
 | `snapshot`/`ui_tree` is slow or hangs | One control's accessibility provider is stalling. Retry with a smaller `max_items`, target the exact window, or use `screenshot` for that app |
-| `unknown element id` or an action hits the wrong control | Ids belong to the latest snapshot. Take a fresh `snapshot`/`ui_tree` after the UI changes (or use `click_element` with a name) |
+| `unknown element id` or an action hits the wrong control | Ids belong to the latest `explore`/`snapshot`/`ui_tree`/`find_elements`. Take a fresh one after the UI changes (or use `click_element` with a name) |
 | `click_element` does nothing on a button | Try `invoke_element` (UI Automation pattern) or focus the window first; some custom-drawn controls are not clickable targets |
 | `type_text` returns "typed ..." but nothing appears | The focused control is not a text field, or the target app runs **elevated** (Windows blocks input from a normal process to an admin window). Click the field first; run the launcher elevated if you really need it |
 | `focus_window` says Windows kept another window in front | Retries and the AttachThreadInput workaround are already applied; if it still fails, click the window once by hand. Windows also forbids a background app from stealing focus from a foreground one |
@@ -461,7 +463,7 @@ per-call audit trail is `.runtime\logs\actions.log` (rotated to `actions.log.1`)
 ```text
 Computer-Use.cmd              <- double-click this (session-only launcher)
 scripts\Start-ComputerUse.ps1 <- bootstrap: auto-update, portable tools, runtime, token, launch
-scripts\computer_use_mcp.py   <- the computer-use MCP server (43 tools)
+scripts\computer_use_mcp.py   <- the computer-use MCP server (44 tools)
 scripts\computer-use.instructions.md <- agent guide injected into every session
 scripts\selftest.py           <- -SelfTest implementation
 scripts\scratch_editor.py     <- throwaway Tk window the self-test types into
