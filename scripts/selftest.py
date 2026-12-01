@@ -664,6 +664,15 @@ async def main() -> int:
                             "missing",
                         )[:100],
                     )
+                    restored_scroll, _ = await call(
+                        session, "scroll", amount=0, target="ExplorePanel",
+                        window=uia_title,
+                    )
+                    record(
+                        "explore restores scroll",
+                        "(0% -> 0%)" in restored_scroll,
+                        restored_scroll[:100],
+                    )
                     explore_id = re.search(
                         r"(e\d+)\s+Button\s+'Check Answer'", explored
                     )
