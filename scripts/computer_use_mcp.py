@@ -17,6 +17,7 @@ import ctypes
 import functools
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -912,20 +913,6 @@ _CHROME_NAMES = {
 _CHROME_AUTOMATION_IDS = {
     "upbutton", "downbutton", "downpagebutton", "scrollbarthumb",
 }
-_PRIMARY_ACTION_RE = re.compile(
-    r"^(next|continue|submit|check|finish|done|save|apply|ok|confirm|allow|"
-    r"accept|start|begin|send|sign in|log in|login|proceed)\b",
-    re.IGNORECASE,
-)
-_SECONDARY_ACTION_RE = re.compile(
-    r"^(back|previous|prev|cancel|close|skip|not now|later|review|edit|"
-    r"change|choose|select)\b",
-    re.IGNORECASE,
-)
-_DESTRUCTIVE_ACTION_RE = re.compile(
-    r"^(delete|remove|discard|reset|clear|uninstall|erase|deactivate)\b",
-    re.IGNORECASE,
-)
 
 
 def _uia_desktop():
@@ -1949,8 +1936,17 @@ def _flash_rect(left: int, top: int, width: int, height: int, ms: int = 900) -> 
 INSTRUCTIONS = """\
 You control a real Windows desktop through this server.
 
-Preferred loop: call `snapshot` (one call = active window, accessibility tree with
-element ids e1/e2/... and optionally a screenshot), then act on the UI by id or
+Orientation: for an unfamiliar app or a multi-step flow, call `explore(window=...)`
+first. It reports each scrollable pane's scrollbar position, viewport size and
+estimated extent, scans the main scrollable panes from the end back to the start
+(100% -> 0%) when the session allows it, and lists controls, inputs, state and
+readable text. It restores the original scroll position. The report is
+observation, not a recommendation; choose the next action from the user's goal.
+Read-only and paused sessions never scroll. Use `snapshot` when you need pixels,
+spatial layout, or an annotated screenshot.
+
+Acting loop: `snapshot` returns the active window, its accessibility tree with
+element ids e1/e2/... and optionally a screenshot; then act on the UI by id or
 accessible name with `click_element`, `invoke_element`, `set_element_text` or
 `read_element`. These hit the real control without coordinate guessing and are far
 more reliable than clicking pixels. For a large window, `find_elements(query,
@@ -1986,6 +1982,9 @@ layout; `monitor=-1` captures everything. `screenshot(window="Title")` captures 
 window even when it is behind another. Use the display that shows the target, or
 clicks will land on the wrong screen.
 
+Exploration is a first pass, not a script: form a hypothesis from the window's
+shape, act on the cheapest safe control, and verify what changed.
+
 Safety: the pointer corner aborts pyautogui. Prefer `close_window(title)` over a
 blind Alt+F4: it asks one specific window to close and never touches another.
 `pause(action="on")` (or Ctrl+Alt+F12) freezes automation and releases held
@@ -1996,9 +1995,9 @@ DPI, elevation, OCR and held input. Every tool call is appended to
 
 if _read_only():
     INSTRUCTIONS += (
-        "\nREAD-ONLY MODE is active: inspect with snapshot/ui_tree/screenshot/"
-        "find_elements/read_element, but all mouse, keyboard, window and launch "
-        "actions are blocked by the server.\n"
+        "\nREAD-ONLY MODE is active: inspect with explore/snapshot/ui_tree/"
+        "screenshot/find_elements/read_element (explore never scrolls), but all "
+        "mouse, keyboard, window and launch actions are blocked by the server.\n"
     )
 
 mcp = FastMCP("computer-use", instructions=INSTRUCTIONS, log_level="WARNING")
@@ -2841,17 +2840,6 @@ def _item_key(item: dict) -> tuple[str, str, str]:
     )
 
 
-def _action_rank(name: str) -> int:
-    text = _clean_label(name).casefold()
-    if _PRIMARY_ACTION_RE.match(text):
-        return 0
-    if _DESTRUCTIVE_ACTION_RE.match(text):
-        return 2
-    if _SECONDARY_ACTION_RE.match(text):
-        return 1
-    return 3
-
-
 def _scroll_state(item: dict) -> dict | None:
     """Current scroll position/view size for a scrollable control."""
     pattern = _scroll_pattern(item["control"])
@@ -2887,17 +2875,37 @@ def _scroll_priority(item: dict) -> int:
     return 0 if item["type"] in {"Document", "Pane", "Group", "Custom"} else 1
 
 
+def _extent_label(view_percent: float) -> str:
+    """Human-readable content extent from a ScrollPattern viewport percentage."""
+    screens = 100.0 / max(1.0, float(view_percent))
+    count = max(1, int(round(screens)))
+    return f"~{count} viewport" + ("" if count == 1 else "s")
+
+
+def _is_chrome_action(item: dict, window_top: int) -> bool:
+    """Whether a control is window/scrollbar chrome rather than app content."""
+    name = _clean_label(item["name"]).casefold()
+    automation = str(item.get("automation_id", "")).casefold()
+    if item["type"] == "Button":
+        if automation in _CHROME_AUTOMATION_IDS or name in _CHROME_NAMES:
+            return True
+        if (
+            name in {"close", "minimize", "maximize", "restore"}
+            and item["rect"][1] <= window_top + 50
+        ):
+            return True
+    if item["type"] == "MenuItem" and name == "system":
+        return True
+    return False
+
+
 def _control_tags(item: dict) -> list[str]:
-    """Compact state tags for the explore report."""
+    """Compact factual state tags for the explore report.
+
+    Deliberately no "primary"/"secondary" labels: the model decides what the
+    next action is, not an English keyword list inside the server.
+    """
     tags: list[str] = []
-    if item["type"] in _ACTION_TYPES:
-        rank = _action_rank(item["name"])
-        if rank == 0:
-            tags.append("primary")
-        elif rank == 1:
-            tags.append("secondary")
-        elif rank == 2:
-            tags.append("destructive")
     if _element_enabled(item) is False:
         tags.append("disabled")
     control = item["control"]
@@ -2936,15 +2944,46 @@ def _format_item(item: dict, tags: list[str] | None = None) -> str:
     return f"{item['id']} {item['type']} {label!r}{suffix}"
 
 
+def _scroll_scan_plan(view: float, max_stops: int) -> tuple[list[float], bool, float]:
+    """Plan an end-to-start scan from a pane's ScrollPattern viewport.
+
+    ``view`` is ``CurrentVerticalViewSize`` in percent. The plan descends from
+    100% to 0% with roughly 20% viewport overlap, so consecutive snapshots share
+    a band instead of sampling the range. When the stop budget is too small for
+    full coverage, the plan still visits both ends and reports coarse coverage.
+    """
+    view = max(1.0, min(100.0, float(view)))
+    step = max(1.0, view * 0.8)
+    needed = max(2, math.ceil(100.0 / step) + 1)
+    budget = max(2, int(max_stops))
+    if needed <= budget:
+        positions = [100.0 - index * step for index in range(needed)]
+        positions[-1] = 0.0
+        full = True
+    else:
+        positions = [100.0 - index * 100.0 / (budget - 1) for index in range(budget)]
+        full = False
+    cleaned: list[float] = []
+    for position in positions:
+        value = round(max(0.0, min(100.0, position)), 1)
+        if not cleaned or abs(cleaned[-1] - value) >= 0.1:
+            cleaned.append(value)
+    if cleaned[-1] != 0.0:
+        cleaned.append(0.0)
+    return cleaned, full, step
+
+
 def _scan_scrollables(
     target: str,
     scrollables: list[tuple[dict, dict]],
     max_items: int,
-    max_screens: int,
+    max_stops: int,
     deadline: float,
 ) -> tuple[dict, list[str], bool]:
-    """Scroll each vertical pane through its range, collecting new controls.
+    """Scroll each vertical pane end-to-start, collecting new controls.
 
+    The scan starts at the bottom (100%) and walks back to the top (0%), using
+    the pane's ScrollPattern viewport to keep consecutive stops overlapping.
     The original scroll position is restored in a finally block, so a failed
     scan cannot leave the user's window at the bottom.
     """
@@ -2953,35 +2992,60 @@ def _scan_scrollables(
     timed_out = False
 
     for item, state in scrollables:
+        label = _clean_label(item["name"]) or str(item.get("automation_id", "")) or item["type"]
         if not state["vertical"]:
             continue
         if time.monotonic() > deadline:
             timed_out = True
             notes.append("scan stopped at the time budget")
             break
-        label = _clean_label(item["name"]) or str(item.get("automation_id", "")) or item["type"]
         original = state["vertical_percent"]
-        view = max(5.0, state["vertical_view"])
-        steps = min(max_screens, max(2, int(100.0 / view) + 1))
+        view = max(1.0, min(100.0, state["vertical_view"]))
+        positions, full, step = _scroll_scan_plan(view, max_stops)
+        scanned = 0
         moved = False
+        failed = False
+        last_percent: float | None = None
         try:
-            for index in range(steps):
+            for percent in positions:
                 if time.monotonic() > deadline:
                     timed_out = True
-                    notes.append(f"scan of {label!r} stopped at the time budget")
                     break
-                percent = 100.0 * index / max(1, steps - 1)
                 if not _set_scroll_percent(state["pattern"], percent):
+                    failed = True
                     notes.append(f"could not move {label!r} to {percent:.0f}%")
                     break
                 moved = True
+                last_percent = percent
+                scanned += 1
                 time.sleep(0.25)
-                step = _build_ui_snapshot(target, max_items)
-                if "error" in step:
-                    notes.append(f"scan of {label!r} failed: {step['error'][:80]}")
+                step_snapshot = _build_ui_snapshot(target, max_items)
+                if "error" in step_snapshot:
+                    failed = True
+                    notes.append(f"scan of {label!r} failed: {step_snapshot['error'][:80]}")
                     break
-                for found in step["items"].values():
+                for found in step_snapshot["items"].values():
                     revealed.setdefault(_item_key(found), found)
+            if scanned:
+                if failed:
+                    coverage = "partial (scan error)"
+                elif full and scanned == len(positions):
+                    coverage = f"full (estimated, {step:.0f}% steps)"
+                elif full:
+                    coverage = "partial (time/scroll limit)"
+                else:
+                    coverage = (
+                        f"coarse (viewport {view:.0f}%, "
+                        f"gaps up to {100.0 / max(1, len(positions) - 1):.0f}%)"
+                    )
+                reached = 100.0 if last_percent is None else last_percent
+                line = (
+                    f"{label!r}: end-to-start 100% -> {reached:.0f}%, "
+                    f"{scanned}/{len(positions)} stops, {coverage}"
+                )
+                notes.append(line)
+            else:
+                notes.append(f"{label!r}: no scan stops completed")
         finally:
             if moved:
                 if _set_scroll_percent(state["pattern"], original):
@@ -2997,23 +3061,30 @@ def explore(
     window: str = "",
     scan_below_fold: bool = True,
     max_items: int = 600,
-    max_screens: int = 5,
-    timeout: float = 15.0,
+    max_screens: int = 12,
+    timeout: float = 20.0,
 ) -> str:
-    """Map a window in one call: scrollables, actions, inputs, text, next step.
+    """Map a window: scrollbars, end-to-start coverage, controls, inputs, text.
 
-    This is the discovery tool for an unfamiliar app or a multi-step flow. It
-    walks the accessibility tree, finds scrollable panes, optionally scans them
-    to reveal below-fold controls, and restores the original scroll position.
-    It then returns visible and off-screen actions (ranked primary/secondary/
-    destructive), input state, readable text, and a likely next action. The eN
-    ids are from the final snapshot and work with click_element and friends.
-    Read-only and paused sessions never scroll; they return the visible map only.
-    Use snapshot instead when you need pixels.
+    This is the orientation tool for an unfamiliar app or a multi-step flow. It
+    walks the accessibility tree, finds scrollable panes, and uses each pane's
+    ScrollPattern to scan from the end back to the start (100% -> 0%) with
+    viewport overlap, then restores the original scroll position. The report is
+    observation only: it lists visible and below-fold controls, input state,
+    readable text, and whether coverage is full, coarse, or partial. It does not
+    choose the next action; the model decides from the user's goal. eN ids are
+    from the final snapshot and work with click_element and friends. Read-only
+    and paused sessions never scroll; they return the visible map only. Use
+    snapshot instead when you need pixels or spatial layout.
+
+    scan_below_fold: false inspects only the current viewport.
+    max_items: accessibility-tree cap (100..1200).
+    max_screens: scroll-stop budget per pane (2..30); higher gives fuller coverage.
+    timeout: seconds for the whole call (3..60).
     """
     max_items = max(100, min(int(max_items), 1200))
-    max_screens = max(2, min(int(max_screens), 6))
-    timeout = max(3.0, min(float(timeout), 30.0))
+    max_screens = max(2, min(int(max_screens), 30))
+    timeout = max(3.0, min(float(timeout), 60.0))
     deadline = time.monotonic() + timeout
 
     result = _build_ui_snapshot(window, max_items)
@@ -3030,6 +3101,7 @@ def explore(
             scrollables.append((item, state))
     scrollables.sort(
         key=lambda pair: (
+            0 if pair[1]["vertical"] else 1,
             _scroll_priority(pair[0]),
             -(pair[0]["rect"][2] * pair[0]["rect"][3]),
             pair[0]["rect"][1],
@@ -3047,12 +3119,27 @@ def explore(
                 + ("read-only session" if read_only else "automation is paused")
             )
         else:
-            scan_targets = [pair for pair in scrollables if pair[1]["vertical"]][:3]
-            revealed, scan_notes, timed_out = _scan_scrollables(
+            vertical_panes = [pair for pair in scrollables if pair[1]["vertical"]]
+            scan_targets = vertical_panes[:3]
+            if not scan_targets:
+                scan_notes.append("no vertical scrollable pane found")
+            if len(vertical_panes) > 3:
+                scan_notes.append(
+                    f"{len(vertical_panes) - 3} more vertical pane(s) not scanned"
+                )
+            if any(
+                pair[1]["horizontal"] and not pair[1]["vertical"]
+                for pair in scrollables
+            ):
+                scan_notes.append("horizontal-only panes are listed but not scanned")
+            revealed, pane_notes, timed_out = _scan_scrollables(
                 target, scan_targets, max_items, max_screens, deadline
             )
+            scan_notes.extend(pane_notes)
             if timed_out:
-                scan_notes.append("results are partial; raise timeout for a fuller scan")
+                scan_notes.append(
+                    "results are partial; raise timeout or max_screens for fuller coverage"
+                )
     else:
         scan_notes.append("below-fold scan disabled")
 
@@ -3074,7 +3161,7 @@ def explore(
             offscreen_cache[item["id"]] = _item_offscreen(item)
         return offscreen_cache[item["id"]]
 
-    actions: list[tuple[int, bool, dict]] = []
+    actions: list[tuple[bool, dict]] = []
     inputs: list[tuple[int, bool, dict]] = []
     for item in by_key.values():
         name = _clean_label(item["name"])
@@ -3084,39 +3171,29 @@ def explore(
                 continue
             if item["type"] == "Button" and _parent_control_type(item["control"]) == "ComboBox":
                 continue
-            if item["type"] == "Button" and (
-                automation in _CHROME_AUTOMATION_IDS
-                or name.casefold() in _CHROME_NAMES
-                or (
-                    name.casefold() in {"close", "minimize", "maximize", "restore"}
-                    and item["rect"][1] <= final["rect"][1] + 50
-                )
-            ):
+            if _is_chrome_action(item, final["rect"][1]):
                 continue
-            if item["type"] == "MenuItem" and name.casefold() == "system":
-                continue
-            actions.append((_action_rank(name), offscreen(item), item))
+            actions.append((offscreen(item), item))
         elif item["type"] in _INPUT_TYPES:
             if not name and not automation:
                 continue
             inputs.append((_INPUT_TYPES_ORDER.get(item["type"], 9), offscreen(item), item))
 
-    def action_sort(row: tuple[int, bool, dict]) -> tuple:
-        rank, _off, item = row
+    def action_sort(row: tuple[bool, dict]) -> tuple:
+        _off, item = row
         return (
-            rank,
-            _ACTION_KIND_ORDER.get(item["type"], 3),
-            _clean_label(item["name"]).casefold(),
             item["rect"][1],
             item["rect"][0],
+            _ACTION_KIND_ORDER.get(item["type"], 3),
+            _clean_label(item["name"]).casefold(),
         )
 
-    def trim_actions(rows: list[tuple[int, bool, dict]]) -> list[tuple[int, bool, dict]]:
+    def trim_actions(rows: list[tuple[bool, dict]]) -> list[tuple[bool, dict]]:
         """Cap the list but never let list/tree rows crowd out real buttons."""
-        trimmed: list[tuple[int, bool, dict]] = []
+        trimmed: list[tuple[bool, dict]] = []
         data_items = 0
         for row in rows:
-            if row[2]["type"] in _DATA_ITEM_TYPES:
+            if row[1]["type"] in _DATA_ITEM_TYPES:
                 if data_items >= 5:
                     continue
                 data_items += 1
@@ -3126,9 +3203,11 @@ def explore(
         return trimmed
 
     actions.sort(key=action_sort)
-    visible_actions = trim_actions([row for row in actions if not row[1]])
-    offscreen_actions = trim_actions([row for row in actions if row[1]])
-    inputs.sort(key=lambda row: (row[0], row[1], row[2]["rect"][1], row[2]["rect"][0]))
+    visible_rows = [row for row in actions if not row[0]]
+    offscreen_rows = [row for row in actions if row[0]]
+    visible_actions = trim_actions(visible_rows)
+    offscreen_actions = trim_actions(offscreen_rows)
+    inputs.sort(key=lambda row: (row[1], row[2]["rect"][1], row[2]["rect"][0], row[0]))
     inputs = inputs[:15]
 
     action_labels = {
@@ -3160,19 +3239,6 @@ def explore(
             focus_item = item
             break
 
-    def first_enabled(rows: list[tuple[int, bool, dict]]) -> dict | None:
-        for _rank, _off, item in rows:
-            if _element_enabled(item) is not False:
-                return item
-        return None
-
-    suggested = (
-        first_enabled([row for row in visible_actions if row[0] == 0])
-        or first_enabled([row for row in visible_actions if row[0] == 1])
-        or first_enabled([row for row in offscreen_actions if row[0] == 0])
-        or first_enabled(visible_actions)
-    )
-
     lines: list[str] = []
     header = (
         f"window: {final['window']!r} hwnd={final['hwnd']} "
@@ -3191,31 +3257,41 @@ def explore(
             parts = []
             if state["vertical"]:
                 parts.append(
-                    f"vertical {state['vertical_percent']:.0f}% "
-                    f"(view {state['vertical_view']:.0f}%)"
+                    f"vertical scrollbar at {state['vertical_percent']:.0f}% "
+                    f"(viewport {state['vertical_view']:.0f}%, "
+                    f"{_extent_label(state['vertical_view'])})"
                 )
             if state["horizontal"]:
                 parts.append(
-                    f"horizontal {state['horizontal_percent']:.0f}% "
-                    f"(view {state['horizontal_view']:.0f}%)"
+                    f"horizontal scrollbar at {state['horizontal_percent']:.0f}% "
+                    f"(viewport {state['horizontal_view']:.0f}%, "
+                    f"{_extent_label(state['horizontal_view'])})"
                 )
             lines.append(f"  - {label!r} {item['type']}: {', '.join(parts)}")
     else:
         lines.append("  (none)")
 
-    def add_action_section(title: str, rows: list[tuple[int, bool, dict]]) -> None:
+    def add_action_section(
+        title: str, rows: list[tuple[bool, dict]], total: int
+    ) -> None:
         lines.append(title)
         if not rows:
             lines.append("  (none)")
             return
-        for _rank, off, item in rows:
+        if total > len(rows):
+            lines.append(
+                f"  (showing {len(rows)} of {total}; use find_elements to narrow)"
+            )
+        for _off, item in rows:
             tags = _control_tags(item)
-            if off:
+            if _off:
                 tags.append("off-screen")
             lines.append("  " + _format_item(item, tags))
 
-    add_action_section("actions (visible):", visible_actions)
-    add_action_section("actions (off-screen / below fold):", offscreen_actions)
+    add_action_section("actions (visible):", visible_actions, len(visible_rows))
+    add_action_section(
+        "actions (off-screen / below fold):", offscreen_actions, len(offscreen_rows)
+    )
 
     lines.append("inputs:")
     if inputs:
@@ -3234,30 +3310,31 @@ def explore(
     else:
         lines.append("  (none)")
 
-    if suggested is not None:
-        tags = _control_tags(suggested)
-        suffix = " (off-screen; scroll first)" if _item_offscreen(suggested) else ""
-        lines.append(f"suggested: {_format_item(suggested, tags)}{suffix}")
-    else:
-        lines.append("suggested: none; inspect with snapshot or find_elements")
-
     revealed_only = [
         item
         for key, item in revealed.items()
         if key not in final_keys
-        and (
-            item["type"] in _INPUT_TYPES
-            or (item["type"] in _ACTION_TYPES and _action_rank(item["name"]) <= 1)
-        )
+        and (item["type"] in _INPUT_TYPES or item["type"] in _ACTION_TYPES)
+        and not _is_chrome_action(item, final["rect"][1])
     ]
+    revealed_only.sort(
+        key=lambda item: (
+            item["type"] in _DATA_ITEM_TYPES,
+            _ACTION_KIND_ORDER.get(item["type"], 9),
+            _clean_label(item["name"]).casefold(),
+        )
+    )
     if revealed_only:
-        lines.append("revealed only while scrolling (scroll the pane and re-run explore for ids):")
-        for item in revealed_only[:8]:
+        lines.append(
+            "also seen while scanning (not in the final tree; scroll and re-run "
+            "explore for ids):"
+        )
+        for item in revealed_only[:10]:
             label = _clean_label(item["name"]) or item["type"]
             lines.append(f"  - {item['type']} {label!r}")
 
     if scan_notes:
-        lines.append("notes:")
+        lines.append("scan:")
         for note in scan_notes:
             lines.append("  - " + note)
     if final.get("truncated"):
@@ -3272,8 +3349,9 @@ def explore(
         )
 
     lines.append(
-        "ids are from this final snapshot; use click_element/invoke_element/"
-        "set_element_text/read_element. For pixels, call snapshot."
+        "observation only: choose the next probe from the user's goal. ids are "
+        "from this final snapshot; use click_element/invoke_element/"
+        "set_element_text/read_element. For pixels or layout, call snapshot."
     )
     return "\n".join(lines)
 

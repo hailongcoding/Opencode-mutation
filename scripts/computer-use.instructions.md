@@ -68,14 +68,23 @@ silently fall back to it after a native tool error.
 
 ## Explore, hypothesize, and finish
 
-For an unfamiliar app or a multi-step flow, do a short reconnaissance pass.
-This is not exhaustive wandering; it is enough to act confidently.
+Treat an unfamiliar window like a new website: get its shape first, form a
+guess about what it is for, then test the guess with the cheapest safe action.
+This is a short reconnaissance pass, not exhaustive wandering.
 
 - If you do not know the window title, call `list_windows` first.
 - Call `explore(window=...)` first for an unfamiliar app or a multi-step flow.
-  It maps scrollable panes, visible and below-fold actions, inputs and their
-  state, readable text, and a likely next action. It scans panes and restores
-  the original scroll position. Read-only and paused sessions never scroll.
+  It reports each scrollable pane's scrollbar position, viewport size and
+  estimated extent; scans the main scrollable panes from the end back to the start
+  (`100% -> 0%`) using the accessibility `ScrollPattern`; lists visible and
+  below-fold controls, inputs, state and readable text; and restores the
+  original scroll position. Read-only and paused sessions never scroll.
+- `explore` is observation, not a recommendation. It deliberately has no
+  "suggested next action": read the map, then decide. Its `scan:` lines say
+  whether coverage is `full`, `coarse`, or `partial`; raise `max_screens` or
+  `timeout` only when the missing content matters. Controls under "also seen
+  while scanning" were not in the final tree; scroll to them and re-run
+  `explore` before using an id.
 - Call `snapshot(window=...)` when you need pixels, spatial layout, or an
   annotated screenshot. It returns the accessibility tree with stable `eN` ids
   and the window rectangle in one round trip.
@@ -89,10 +98,30 @@ This is not exhaustive wandering; it is enough to act confidently.
   several controls, then verify with a cheap read and a fresh look only when
   the tree has actually changed.
 
+### Think like a curious human
+
+- First pass: what is this window for? Look at the title, the main heading, the
+  controls at the top and bottom, the scroll extent, the focused control, and
+  any disabled or selected state. These are landmarks, not instructions.
+- Form one or two concrete hypotheses, for example "this is a quiz; Check
+  Answer will reveal feedback and a Next button" or "this is a settings dialog;
+  the left list switches panes". Pick the cheapest action that would prove or
+  disprove the hypothesis.
+- Act, then read what changed: new text, enabled/disabled controls, a new step,
+  a validation message. Revise the hypothesis. If nothing changed, the action
+  was wrong or the control is inert; try a different route.
+- Focus on signals that move the task: the question, required fields, the
+  current step, errors, the selected tab, and controls that look required.
+  Ignore boilerplate, navigation chrome, ads and decorative text unless they
+  block the task.
+- When two routes are plausible, prefer the one that is reversible, visible and
+  cheap to verify.
+
 Before concluding that a control is missing, check the likely hiding places:
 
 - re-read `explore`'s "actions (off-screen / below fold)" section; its ids are
-  current and `click_element`/`scroll_into_view` will try to reveal them;
+  from the final snapshot and `click_element`/`scroll_into_view` will try to
+  reveal them;
 - if `explore` found no scrollable pane, scroll the page or content pane
   (`scroll(target=..., window=...)`, or `scroll(x=..., y=...)` over the content
   when the tree has no scrollable pane) and re-snapshot;
@@ -108,9 +137,10 @@ reveal feedback and a Next button." Act on the cheapest safe control, then
 verify the state change. Use visible labels and standard conventions: Enter
 submits, Tab moves focus, Space toggles, Esc closes, arrows navigate lists.
 
-For quizzes, forms, wizards, and other multi-step flows, find the current step
-and primary action (`Check`, `Submit`, `Next`, `Continue`), select or type the
-answer, submit/check it, read the feedback, and advance. Handle validation
+For quizzes, forms, wizards, and other multi-step flows, infer the current step
+from the visible question, the checked/selected state, and which controls are
+enabled. Labels such as Check, Submit, Next, Continue and Back are clues, not a
+script. Answer, submit/check, read the feedback, and advance. Handle validation
 errors and repeat until the flow reports completion. Report the score/result if
 the app shows it.
 
@@ -118,13 +148,13 @@ Do not stop after the first successful click or the first obstacle, and do not
 ask the user to scroll or click for you when the native tools can do it.
 
 Bound the exploration: a few targeted probes, not every menu and setting.
-Explore more only when the task requires it or the user asks.
+Explore more when the task requires it or the user asks.
 
 ## Choose the right native action
 
 | Goal | Preferred tool |
 | --- | --- |
-| Map an unfamiliar or multi-step window | `explore` (scrollables, below-fold actions, inputs, text, likely next action) |
+| Map an unfamiliar or multi-step window | `explore` (scrollbars, end-to-start coverage, controls, inputs, text; observation only) |
 | Click a named button, link, or item | `click_element` (try `invoke_element` first when it is a Button) |
 | Type into a field | `set_element_text` (ValuePattern) then `read_element` to verify; `type_text` if the field has no ValuePattern |
 | Read a field or label | `read_element` |

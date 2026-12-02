@@ -1,7 +1,7 @@
 """Self-test: proves the computer-use MCP server works, without starting OpenCode.
 
 Checks, in order:
-  * every tool is registered
+  * every tool is registered and the server instructions point at explore
   * runtime_status / screen_info answer
   * screenshots come back as images
   * the clipboard round-trips (accented text, emoji, newlines) and is restored
@@ -237,7 +237,7 @@ async def main() -> int:
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
-            await session.initialize()
+            initialized = await session.initialize()
             try:
                 audit_offset = os.path.getsize(AUDIT_LOG)
             except OSError:
@@ -260,6 +260,17 @@ async def main() -> int:
                 "no shell/git tools exposed",
                 not exposed,
                 "none" if not exposed else f"forbidden: {', '.join(exposed)}",
+            )
+
+            server_instructions = initialized.instructions or ""
+            record(
+                "server instructions mention explore",
+                "`explore(window=...)`" in server_instructions
+                and "end back to the start" in server_instructions
+                and "observation, not a recommendation" in server_instructions,
+                server_instructions.splitlines()[0][:90]
+                if server_instructions
+                else "no instructions",
             )
 
             status, _ = await call(session, "runtime_status")
@@ -632,6 +643,8 @@ async def main() -> int:
                         "explore (state map)",
                         "ExplorePanel" in explored
                         and "Question: Which planet" in explored
+                        and "scrollables:" in explored
+                        and "scan:" in explored
                         and "actions (visible):" in explored
                         and "actions (off-screen / below fold):" in explored,
                         explored.splitlines()[0][:100] if explored else "no text",
@@ -641,6 +654,7 @@ async def main() -> int:
                         "Next Step" in below_part
                         and "Submit Answer" in below_part
                         and "Next Step" not in visible_part
+                        and "end-to-start" in explored
                         and "restored" in explored,
                         next(
                             (line for line in below_part.splitlines() if "Next Step" in line),
@@ -648,10 +662,47 @@ async def main() -> int:
                         )[:100],
                     )
                     record(
-                        "explore (ranking + disabled)",
-                        "[primary" in below_part and "disabled" in below_part,
+                        "explore (scroll coverage)",
+                        "end-to-start" in explored
+                        and ("full" in explored or "coarse" in explored),
+                        next(
+                            (line for line in explored.splitlines() if "end-to-start" in line),
+                            "missing",
+                        )[:110],
+                    )
+                    record(
+                        "explore (state tags, no ranking)",
+                        "disabled" in below_part
+                        and "[primary" not in explored
+                        and "suggested:" not in explored,
                         next(
                             (line for line in below_part.splitlines() if "Submit Answer" in line),
+                            "missing",
+                        )[:100],
+                    )
+                    full_explored, _ = await call(
+                        session, "explore", window=uia_title,
+                        scan_below_fold=True, max_items=600, max_screens=12,
+                    )
+                    record(
+                        "explore (full coverage)",
+                        "end-to-start" in full_explored
+                        and "full (estimated" in full_explored,
+                        next(
+                            (line for line in full_explored.splitlines() if "end-to-start" in line),
+                            "missing",
+                        )[:110],
+                    )
+                    record(
+                        "explore (lazily revealed content)",
+                        "also seen while scanning" in full_explored
+                        and "Lazy Extra" in full_explored,
+                        next(
+                            (
+                                line
+                                for line in full_explored.splitlines()
+                                if "Lazy Extra" in line
+                            ),
                             "missing",
                         )[:100],
                     )

@@ -285,7 +285,7 @@ $form.Controls.Add($stopButton)
 
 # Scrollable discovery target for the explore tool: the first three controls
 # are visible, while Next/Finish/Submit sit below the panel's fold. Submit is
-# disabled so the report has to distinguish "primary" from "actionable".
+# disabled so the report has to expose state without guessing intent.
 $explorePanel = New-Object Windows.Forms.Panel
 $explorePanel.Name = "ExplorePanel"
 $explorePanel.Location = New-Object Drawing.Point(620, 470)
@@ -350,5 +350,23 @@ $exploreSubmit.Location = New-Object Drawing.Point(5, 400)
 $exploreSubmit.Width = 120
 $exploreSubmit.Enabled = $false
 $explorePanel.Controls.Add($exploreSubmit)
+
+# Lazily materialized row: it exists only while the panel is scrolled down, so
+# the explore scan has to report content that is gone after restoring to top.
+$exploreLazy = New-Object Windows.Forms.Button
+$exploreLazy.Name = "ExploreLazy"
+$exploreLazy.Text = "Lazy Extra"
+$exploreLazy.Location = New-Object Drawing.Point(5, 450)
+$exploreLazy.Width = 120
+$exploreLazy.Add_Click({ Set-State "explore-lazy" })
+
+$explorePanel.Add_Scroll({
+    $offset = $explorePanel.VerticalScroll.Value
+    if ($offset -gt 200 -and -not $explorePanel.Controls.Contains($exploreLazy)) {
+        $explorePanel.Controls.Add($exploreLazy)
+    } elseif ($offset -le 10 -and $explorePanel.Controls.Contains($exploreLazy)) {
+        $explorePanel.Controls.Remove($exploreLazy)
+    }
+})
 
 [void]$form.ShowDialog()

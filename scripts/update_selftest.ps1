@@ -198,6 +198,11 @@ try {
         $guideText -match 'scroll_into_view' -and
         $guideText -match 'quizzes'
     )
+    Check "agent guide treats explore as observation" (
+        $guideText -match 'end back to the start' -and
+        $guideText -match 'observation, not a recommendation' -and
+        $guideText -match 'no\s+"suggested next action"'
+    )
     Check "agent guide covers native tools and COM trade-offs" (
         $guideText -match '`computer` tools' -and
         $guideText -match 'win32com' -and
