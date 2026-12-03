@@ -19,7 +19,7 @@ then act on them by id/name instead of guessing pixels.
 
 | Tool | What it does |
 | --- | --- |
-| `explore` | **Best first call for an unfamiliar or multi-step window.** Reports scrollbar position, viewport size and estimated extent for each scrollable pane; scans the main scrollable panes from the end back to the start (`100% -> 0%`) and lists visible/below-fold controls, inputs, state and readable text. It restores the original scroll and marks coverage `full`, `coarse` or `partial`. Observation only — it never chooses the next action; read-only and paused sessions never scroll. The returned `eN` ids work with the element tools |
+| `explore` | **Best first call for an unfamiliar or multi-step window.** Reports each scrollable pane's scrollbar position, viewport size and estimated extent, then lists visible and off-screen controls, inputs, state and readable text. It never scrolls, ranks actions or suggests a step — the model decides. If content is virtualized or missing from the tree, scroll the pane and call `explore` again. The returned `eN` ids work with the element tools |
 | `snapshot` | **Use when you need pixels or spatial layout.** One call returns the active window, its accessible tree with `eN` ids, and a screenshot. `annotate=true` draws numbered boxes on the image (Set-of-Mark), and controls whose stable automation id differs from their visible label show it as `#AutomationId` |
 | `ui_tree`, `find_elements` | Text-only tree and cheap name/type/automation-id search; results carry the same `eN` ids and bounds |
 | `click_element`, `invoke_element` | Click or invoke a control by id (`e12`), name (`"Save"`) or automation id; `click_element` accepts `modifiers="ctrl+shift"`, and `invoke_element` uses UI Automation without moving the mouse |
@@ -81,8 +81,9 @@ matter which project folder you launched from. The guide tells the model to:
 - not force the MCP on non-GUI tasks, and not reflexively write COM/RPA scripts
   for GUI tasks;
 - explore an unfamiliar app with a short bounded reconnaissance — `explore` for
-  scrollbar-aware end-to-start coverage, snapshot/search for detail, tabs,
-  overflow menus, keyboard focus — then form a hypothesis, act, and verify;
+  the current state map and scrollbar extents, snapshot/search for pixels and
+  detail, tabs, overflow menus, keyboard focus — then form a hypothesis, act,
+  and verify;
 - continue quizzes, forms, wizards, and other multi-step flows to completion
   instead of stopping at the first obstacle;
 - build a one-off presentation in the app UI (the guide includes a PowerPoint
@@ -166,6 +167,10 @@ Launcher changes (`Computer-Use.cmd`, `Start-ComputerUse.ps1`) apply on the
 **next** run; MCP server changes apply immediately because the server starts
 after the update. Offline, or if git is not installed, the check is skipped and
 the local version runs.
+
+A folder downloaded with GitHub's **Code > Download ZIP** has no `.git`
+directory. It runs normally, but it cannot auto-update. Re-download the ZIP or
+clone the repository with git to receive updates.
 
 ```powershell
 .\Computer-Use.cmd -NoUpdate      # skip the GitHub check for this run
@@ -274,7 +279,7 @@ switches:
 | Switch | Effect |
 | --- | --- |
 | `-Reinstall` | Wipe and rebuild `.runtime\venv` |
-| `-SelfTest` | Check the whole native surface without launching OpenCode: 44 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, scrollbar-aware end-to-start `explore` coverage on a scrollable WinForms harness (no localized system dialogs), element actions, tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
+| `-SelfTest` | Check the whole native surface without launching OpenCode: 44 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, scrollbar-aware `explore` mapping on a scrollable WinForms harness (no localized system dialogs), element actions, tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
 | `-NoUpdate` | Skip the GitHub auto-update check for this run |
 | `-PrintConfig` | Print the session-only OpenCode config as JSON and exit; the token is redacted, so you can verify the MCP entry and injected agent guide |
 | `-PrepareVendor` | Copy portable OpenCode + uv into `vendor\` (toolchain only; Python and packages are still downloaded on first run) |
@@ -444,7 +449,7 @@ background process after detach.
 | `file_dialog` fills the box but the dialog stays open | Pass `window=<exact title>`; the tool prefers the default button (automation id 1) over the split-button drop-down, and reports the method it used |
 | `read_table` returns no rows | Pass `target=<list/grid element>` explicitly and raise `max_rows`; virtualized rows may need `scroll(target=..., amount=...)` first |
 | `scroll_into_view` cannot find a far row | Scroll the container with `scroll(target=..., amount=...)` until the row is exposed, then call `scroll_into_view`; some apps only materialize visible rows |
-| `explore` finds no below-fold actions | The pane may expose no `ScrollPattern`, the scan may be `coarse`/`partial`, or it is canvas/Electron content. Raise `max_screens`/`timeout`, or use `screenshot` + `scroll(x=..., y=...)` and re-snapshot. Read-only and paused sessions intentionally skip the scan |
+| `explore` finds no below-fold actions | The pane may expose no `ScrollPattern`, or it is canvas/Electron content; some virtualized content only materializes after scrolling. Scroll the pane and call `explore` again, or use `screenshot` + `scroll(x=..., y=...)` |
 | Clicks land slightly off | Screenshots are scaled; always click using coordinates from the most recent `screenshot`, and capture the monitor that holds the target window |
 | `snapshot`/`ui_tree` shows no controls | That app exposes no useful UI Automation tree (some games, some Tk/Electron builds). Use `screenshot` + `click`/`type_text` instead |
 | `snapshot`/`ui_tree` is slow or hangs | One control's accessibility provider is stalling. Retry with a smaller `max_items`, target the exact window, or use `screenshot` for that app |

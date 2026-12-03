@@ -352,7 +352,7 @@ $exploreSubmit.Enabled = $false
 $explorePanel.Controls.Add($exploreSubmit)
 
 # Lazily materialized row: it exists only while the panel is scrolled down, so
-# the explore scan has to report content that is gone after restoring to top.
+# a scroll-then-explore pass can observe content that is gone at the top.
 $exploreLazy = New-Object Windows.Forms.Button
 $exploreLazy.Name = "ExploreLazy"
 $exploreLazy.Text = "Lazy Extra"

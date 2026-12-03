@@ -75,16 +75,15 @@ This is a short reconnaissance pass, not exhaustive wandering.
 - If you do not know the window title, call `list_windows` first.
 - Call `explore(window=...)` first for an unfamiliar app or a multi-step flow.
   It reports each scrollable pane's scrollbar position, viewport size and
-  estimated extent; scans the main scrollable panes from the end back to the start
-  (`100% -> 0%`) using the accessibility `ScrollPattern`; lists visible and
-  below-fold controls, inputs, state and readable text; and restores the
-  original scroll position. Read-only and paused sessions never scroll.
+  estimated extent, then lists visible and off-screen controls, inputs, state
+  and readable text. It does not scroll or change the window; if content is
+  virtualized or missing from the tree, scroll the pane yourself and call
+  `explore` again.
 - `explore` is observation, not a recommendation. It deliberately has no
-  "suggested next action": read the map, then decide. Its `scan:` lines say
-  whether coverage is `full`, `coarse`, or `partial`; raise `max_screens` or
-  `timeout` only when the missing content matters. Controls under "also seen
-  while scanning" were not in the final tree; scroll to them and re-run
-  `explore` before using an id.
+  "suggested next action" and no fixed scan order: read the map, form a
+  hypothesis, then decide. Controls under "actions (off-screen / below fold)"
+  are in the tree but outside the viewport; `click_element`/`scroll_into_view`
+  will reveal them.
 - Call `snapshot(window=...)` when you need pixels, spatial layout, or an
   annotated screenshot. It returns the accessibility tree with stable `eN` ids
   and the window rectangle in one round trip.
@@ -120,7 +119,7 @@ This is a short reconnaissance pass, not exhaustive wandering.
 Before concluding that a control is missing, check the likely hiding places:
 
 - re-read `explore`'s "actions (off-screen / below fold)" section; its ids are
-  from the final snapshot and `click_element`/`scroll_into_view` will try to
+  from the latest snapshot and `click_element`/`scroll_into_view` will try to
   reveal them;
 - if `explore` found no scrollable pane, scroll the page or content pane
   (`scroll(target=..., window=...)`, or `scroll(x=..., y=...)` over the content
@@ -154,7 +153,7 @@ Explore more when the task requires it or the user asks.
 
 | Goal | Preferred tool |
 | --- | --- |
-| Map an unfamiliar or multi-step window | `explore` (scrollbars, end-to-start coverage, controls, inputs, text; observation only) |
+| Map an unfamiliar or multi-step window | `explore` (scrollbars, current-view controls, inputs, text; observation only) |
 | Click a named button, link, or item | `click_element` (try `invoke_element` first when it is a Button) |
 | Type into a field | `set_element_text` (ValuePattern) then `read_element` to verify; `type_text` if the field has no ValuePattern |
 | Read a field or label | `read_element` |
@@ -229,10 +228,10 @@ quietly switch without saying why.
 
 - In read-only mode, inspection tools work but every action is blocked. Say so
   instead of repeatedly retrying a blocked action. `explore` still maps the
-  visible window but intentionally skips its below-fold scroll scan.
+  current view; it never moves the scroll position.
 - **Ctrl+Alt+F12** pauses automation and releases held input. If tools report
-  that automation is paused, do not fight it; tell the user. `explore` also
-  skips its scroll scan while paused.
+  that automation is paused, do not fight it; tell the user. `explore` is
+  read-only and still works while paused.
 - Every action is written to `.runtime\logs\actions.log` with typed text
   redacted. Do not type passwords or other secrets unless the user explicitly
   asks and understands the risk.

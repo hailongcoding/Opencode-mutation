@@ -266,8 +266,9 @@ async def main() -> int:
             record(
                 "server instructions mention explore",
                 "`explore(window=...)`" in server_instructions
-                and "end back to the start" in server_instructions
-                and "observation, not a recommendation" in server_instructions,
+                and "without moving the scroll position" in server_instructions
+                and "observation, not a recommendation" in server_instructions
+                and "end back to the start" not in server_instructions,
                 server_instructions.splitlines()[0][:90]
                 if server_instructions
                 else "no instructions",
@@ -633,8 +634,7 @@ async def main() -> int:
                     )
 
                     explored, _ = await call(
-                        session, "explore", window=uia_title,
-                        scan_below_fold=True, max_items=600, max_screens=3,
+                        session, "explore", window=uia_title, max_items=600
                     )
                     visible_part, _, below_part = explored.partition(
                         "actions (off-screen / below fold):"
@@ -644,31 +644,29 @@ async def main() -> int:
                         "ExplorePanel" in explored
                         and "Question: Which planet" in explored
                         and "scrollables:" in explored
-                        and "scan:" in explored
                         and "actions (visible):" in explored
                         and "actions (off-screen / below fold):" in explored,
                         explored.splitlines()[0][:100] if explored else "no text",
                     )
                     record(
-                        "explore (below-fold scan)",
+                        "explore (below-fold controls)",
                         "Next Step" in below_part
                         and "Submit Answer" in below_part
-                        and "Next Step" not in visible_part
-                        and "end-to-start" in explored
-                        and "restored" in explored,
+                        and "Next Step" not in visible_part,
                         next(
                             (line for line in below_part.splitlines() if "Next Step" in line),
                             "missing",
                         )[:100],
                     )
                     record(
-                        "explore (scroll coverage)",
-                        "end-to-start" in explored
-                        and ("full" in explored or "coarse" in explored),
+                        "explore (no fixed scan)",
+                        "end-to-start" not in explored
+                        and "scan:" not in explored
+                        and "max_screens" not in explored,
                         next(
-                            (line for line in explored.splitlines() if "end-to-start" in line),
-                            "missing",
-                        )[:110],
+                            (line for line in explored.splitlines() if "scan:" in line),
+                            "no scan section",
+                        )[:100],
                     )
                     record(
                         "explore (state tags, no ranking)",
@@ -677,32 +675,6 @@ async def main() -> int:
                         and "suggested:" not in explored,
                         next(
                             (line for line in below_part.splitlines() if "Submit Answer" in line),
-                            "missing",
-                        )[:100],
-                    )
-                    full_explored, _ = await call(
-                        session, "explore", window=uia_title,
-                        scan_below_fold=True, max_items=600, max_screens=12,
-                    )
-                    record(
-                        "explore (full coverage)",
-                        "end-to-start" in full_explored
-                        and "full (estimated" in full_explored,
-                        next(
-                            (line for line in full_explored.splitlines() if "end-to-start" in line),
-                            "missing",
-                        )[:110],
-                    )
-                    record(
-                        "explore (lazily revealed content)",
-                        "also seen while scanning" in full_explored
-                        and "Lazy Extra" in full_explored,
-                        next(
-                            (
-                                line
-                                for line in full_explored.splitlines()
-                                if "Lazy Extra" in line
-                            ),
                             "missing",
                         )[:100],
                     )
@@ -715,17 +687,55 @@ async def main() -> int:
                             "missing",
                         )[:100],
                     )
-                    restored_scroll, _ = await call(
+                    still_zero, _ = await call(
                         session, "scroll", amount=0, target="ExplorePanel",
                         window=uia_title,
                     )
                     record(
-                        "explore restores scroll",
-                        "(0% -> 0%)" in restored_scroll,
-                        restored_scroll[:100],
+                        "explore leaves scroll untouched",
+                        "(0% -> 0%)" in still_zero,
+                        still_zero[:100],
+                    )
+                    await call(
+                        session, "scroll", amount=-50, target="ExplorePanel",
+                        window=uia_title,
+                    )
+                    scrolled_explored, _ = await call(
+                        session, "explore", window=uia_title, max_items=600
+                    )
+                    record(
+                        "explore after manual scroll",
+                        "Lazy Extra" in scrolled_explored,
+                        next(
+                            (
+                                line
+                                for line in scrolled_explored.splitlines()
+                                if "Lazy Extra" in line
+                            ),
+                            "missing",
+                        )[:100],
+                    )
+                    await call(
+                        session, "scroll", amount=50, target="ExplorePanel",
+                        window=uia_title,
+                    )
+                    restored_explored, _ = await call(
+                        session, "explore", window=uia_title, max_items=600
+                    )
+                    record(
+                        "explore after scroll back",
+                        "Lazy Extra" not in restored_explored,
+                        next(
+                            (
+                                line
+                                for line in restored_explored.splitlines()
+                                if "Lazy Extra" in line
+                            ),
+                            "not present",
+                        )[:100],
                     )
                     explore_id = re.search(
-                        r"(e\d+)\s+Button\s+'Check Answer'", explored
+                        r"(e\d+)\s+Button\s+'Check Answer'", restored_explored
                     )
                     if explore_id:
                         clicked_explore, _ = await call(
@@ -1377,16 +1387,15 @@ async def main() -> int:
 
                     paused, _ = await call(session, "pause", action="on")
                     paused_explore, _ = await call(
-                        session, "explore", window=uia_title, scan_below_fold=True
+                        session, "explore", window=uia_title
                     )
                     record(
-                        "pause allows explore without scanning",
-                        "scan skipped: automation is paused" in paused_explore
+                        "pause allows explore",
+                        not paused_explore.startswith("PAUSED")
                         and "actions (visible):" in paused_explore,
-                        next(
-                            (line for line in paused_explore.splitlines() if "scan skipped" in line),
-                            "missing",
-                        )[:100],
+                        paused_explore.splitlines()[0][:100]
+                        if paused_explore
+                        else "no text",
                     )
                     paused_failures = []
                     for tool, args in MUTATING_CALLS.items():

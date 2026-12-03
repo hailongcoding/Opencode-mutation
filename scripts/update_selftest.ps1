@@ -7,6 +7,7 @@
 #   * an up-to-date checkout reports "current"
 #   * a dirty checkout is never overwritten
 #   * a diverged checkout (local commits) is never merged or reset
+#   * a ZIP-style folder without .git is skipped and left alone
 #   * -NoUpdate skips the check and reports "skipped"
 #   * the startup countdown accepts any key and skips redirected input
 #   * the agent guide chooses the best route, explores, and covers COM trade-offs
@@ -181,6 +182,21 @@ try {
         ((Get-Content (Join-Path $work "local-only.txt") -Raw).Trim() -eq "local work")
     )
 
+    # A ZIP download has no .git. It must run as-is, not try to update.
+    $zipDir = Join-Path $base "zip-download"
+    New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
+    $zipFile = Join-Path $zipDir "downloaded.txt"
+    Set-Content -Path $zipFile -Value "download" -Encoding ascii
+    $script:Root = $zipDir
+    $zipResult = Update-LauncherRepo -PassThru
+    Check "non-git folder reports skipped" (
+        $zipResult -and $zipResult.Status -eq "skipped" -and
+        $zipResult.Message -match "not a git checkout"
+    ) $(if ($zipResult) { $zipResult.Message } else { "no result" })
+    Check "non-git folder left untouched" (
+        (Get-Content $zipFile -Raw).Trim() -eq "download"
+    )
+
     $guide = Join-Path $PSScriptRoot "computer-use.instructions.md"
     $guideText = if (Test-Path $guide) { Get-Content $guide -Raw } else { "" }
     Check "agent guide exists" (Test-Path $guide)
@@ -193,15 +209,16 @@ try {
     Check "agent guide explores and finishes" (
         $guideText -match 'Explore, hypothesize, and finish' -and
         $guideText -match '`explore`' -and
-        $guideText -match 'below-fold' -and
+        $guideText -match 'off-screen / below fold' -and
         $guideText -match 'hypothesis' -and
         $guideText -match 'scroll_into_view' -and
         $guideText -match 'quizzes'
     )
     Check "agent guide treats explore as observation" (
-        $guideText -match 'end back to the start' -and
+        $guideText -match 'does not scroll' -and
         $guideText -match 'observation, not a recommendation' -and
-        $guideText -match 'no\s+"suggested next action"'
+        $guideText -match 'no\s+"suggested next action"' -and
+        $guideText -notmatch 'end back to the start'
     )
     Check "agent guide covers native tools and COM trade-offs" (
         $guideText -match '`computer` tools' -and

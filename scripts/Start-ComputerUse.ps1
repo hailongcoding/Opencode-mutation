@@ -29,7 +29,9 @@
     git fetch/pull output is streamed in a bordered console pane; on success the
     launcher reports that the update is complete, clears the pane and continues.
     .runtime, vendor files and user data are preserved; local commits and
-    uncommitted edits are never overwritten. Use -NoUpdate to skip the check.
+    uncommitted edits are never overwritten. A ZIP download has no .git, so it
+    runs but does not auto-update; re-download it or clone with git. Use
+    -NoUpdate to skip the check.
 
     -ReadOnly (or --read-only) keeps the inspection tools but blocks every input,
     window and launch action inside the MCP server. Ctrl+Alt+F12 pauses
@@ -305,6 +307,7 @@ function Update-LauncherRepo {
         return
     }
     if (-not (Test-Path (Join-Path $script:Root ".git"))) {
+        $result.Message = "Update check skipped: this folder is not a git checkout (ZIP download?)."
         if ($PassThru) { return $result }
         return
     }
