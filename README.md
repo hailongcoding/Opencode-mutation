@@ -148,43 +148,77 @@ non-interactive input skips the countdown, so scripted launches never block.
 
 ### Launcher updates
 
-When this folder is a git checkout, the launcher checks GitHub `origin/main` at
-startup. If the checkout is **clean and strictly behind**, it fast-forwards with
-`git pull --ff-only`. Local commits, uncommitted edits and untracked files are
-never overwritten; the check is skipped with a warning instead. `.runtime\`,
-`vendor\` and ignored files are untouched, so the private Python, venv, logs and
-cached tools survive updates.
+The launcher checks GitHub at startup. How it updates depends on how this folder
+was installed.
+
+**Git checkout (has `.git`).** If the checkout is **clean and strictly behind**,
+it fast-forwards with `git pull --ff-only`. Local commits, uncommitted edits and
+untracked files are never overwritten; the check is skipped with a warning
+instead. `.runtime\`, `vendor\` and ignored files are untouched, so the private
+Python, venv, logs and cached tools survive updates.
+
+**ZIP or release download (no `.git`).** The folder ships a `manifest.json` with
+SHA-256 fingerprints of every tracked file. At launch the updater downloads the
+latest release zip, verifies it against `SHA256SUMS` and the manifest inside the
+zip, then compares three hashes per file: the installed baseline, your local
+copy, and the new upstream copy.
+
+- Files you never edited are replaced with the new version.
+- Files you edited locally are kept, even if upstream did not change them.
+- If you and upstream both changed the same file, your file stays and the
+  upstream copy is written beside it as `<name>.new`.
+- New upstream files are added. If you already had a file at a path upstream
+  now tracks, your copy is backed up under `.runtime\backup\<version>\` before
+  the upstream file is written.
+- Files upstream removed are deleted only when you never edited them.
+- `.runtime\`, `vendor\`, logs and files you added are never touched.
+
+The first launch records the installed fingerprints at
+`.runtime\update\installed.json`. A ZIP downloaded before this feature has no
+`manifest.json`: it runs normally but skips the check with a message until you
+download one release manually to establish the baseline.
 
 When an update is available, a bordered **update log** pane opens in the console
-and streams the `git fetch` and `git pull` output, including progress and changed
-files. On success the pane reports **“Update complete - ready for launch”**, then
-the launcher clears the screen, reprints the normal header and continues. If the
-pull fails, the pane stays on screen with the failing git output and the local
-version still launches. No pane is shown when the checkout is already current,
-dirty, diverged or offline.
+and streams the download, checksum verification and per-file summary. On success
+the pane reports **“Update complete - ready for launch”**, then the launcher
+clears the screen, reprints the normal header and continues. If the update
+fails, the pane stays on screen with the error and the local version still
+launches; the next launch retries, and files already at the new version are
+skipped. No pane is shown when the folder is already current, offline, or has no
+published release.
 
 Launcher changes (`Computer-Use.cmd`, `Start-ComputerUse.ps1`) apply on the
 **next** run; MCP server changes apply immediately because the server starts
-after the update. Offline, or if git is not installed, the check is skipped and
-the local version runs.
-
-A folder downloaded with GitHub's **Code > Download ZIP** has no `.git`
-directory. It runs normally, but it cannot auto-update. Re-download the ZIP or
-clone the repository with git to receive updates.
+after the update.
 
 ```powershell
+.\Computer-Use.cmd -Status        # installed version, locally modified files, newer release?
 .\Computer-Use.cmd -NoUpdate      # skip the GitHub check for this run
 .\Computer-Use.cmd --no-update    # same, for scripted callers
 ```
+
+`-Status` prints the installed version, the tracked files whose hash differs
+from the baseline, any missing tracked files, and whether a newer release exists.
+It never writes anything.
 
 The pinned OpenCode/uv/Python versions are **not** changed by auto-update; only
 this launcher repository's own files move forward.
 
 Auto-update is **launcher-only**. It is not an MCP tool, the model cannot invoke
-git, and it never commits, pushes, resets, cleans or force-updates anything. It
-only fast-forwards a clean checkout from `origin/main`; local commits,
-uncommitted edits and untracked files are left alone. Use `-NoUpdate` to disable
-the check entirely.
+it, and it never commits, pushes, resets, cleans or force-updates anything. It
+only fast-forwards a clean checkout, or applies release files through the
+manifest rules above. Use `-NoUpdate` to disable the check entirely.
+
+Maintainers publish a release with:
+
+```powershell
+.\scripts\New-Release.ps1 -Version 1.1.0 -Commit -Publish -Notes "What changed"
+```
+
+That writes `VERSION` and `manifest.json`, builds
+`dist\computer-use-<version>.zip` plus `SHA256SUMS`, commits and tags
+`v<version>`, pushes, and uploads both assets with `gh`. Without `-Commit` it
+only builds the files and prints the manual commands.
 
 ### Pair a phone, tablet or remote device
 
@@ -333,9 +367,10 @@ one component is more likely to break the MCP connection than to improve the
 setup.
 
 OpenCode still needs internet for models. The launcher's own files are checked
-against GitHub at startup and fast-forwarded only when the checkout is clean and
-behind (see **Launcher updates**), or you can update deliberately with `git pull`
-from <https://github.com/hailongcoding/Opencode-mutation>.
+against GitHub at startup: a git checkout is fast-forwarded only when it is
+clean and behind, and a ZIP/release folder updates through `manifest.json` while
+keeping your edits (see **Launcher updates**). You can also update deliberately
+with `git pull` from <https://github.com/hailongcoding/Opencode-mutation>.
 
 If a newer OpenCode is genuinely required, treat it as a development change: edit
 the `$script:OpenCodeVersion` / `$script:UvVersion` constants in
@@ -445,7 +480,9 @@ background process after detach.
 | `Refusing to start: no active launcher session` | Start through `Computer-Use.cmd`; that message means the server was run outside the launcher |
 | `BLOCKED: this Computer-Use session is read-only` | Relaunch without `-ReadOnly` / `--read-only` (and clear `COMPUTER_USE_READ_ONLY`) if the session is supposed to act |
 | Every action returns `PAUSED` | Press **Ctrl+Alt+F12** or call `pause(action="off")`; `runtime_status` shows `paused` |
-| Auto-update says it was skipped | The checkout has local commits, uncommitted edits or untracked files, git is missing, or GitHub is unreachable. Commit/stash your work, or use `-NoUpdate`; local work is never overwritten |
+| Auto-update says it was skipped | A git checkout has local commits, uncommitted edits or untracked files, git is missing, or GitHub is unreachable. Commit/stash your work, or use `-NoUpdate`; local work is never overwritten |
+| ZIP folder says "no manifest baseline" | The download predates release tracking. Download one current release manually; later launches update automatically |
+| `-Status` lists files you did not edit | Line endings or encoding changed. Text files are compared with CRLF/CR normalized, but other edits (trailing whitespace, BOM changes) still count as local |
 | `file_dialog` fills the box but the dialog stays open | Pass `window=<exact title>`; the tool prefers the default button (automation id 1) over the split-button drop-down, and reports the method it used |
 | `read_table` returns no rows | Pass `target=<list/grid element>` explicitly and raise `max_rows`; virtualized rows may need `scroll(target=..., amount=...)` first |
 | `scroll_into_view` cannot find a far row | Scroll the container with `scroll(target=..., amount=...)` until the row is exposed, then call `scroll_into_view`; some apps only materialize visible rows |
@@ -468,18 +505,24 @@ per-call audit trail is `.runtime\logs\actions.log` (rotated to `actions.log.1`)
 
 ```text
 Computer-Use.cmd              <- double-click this (session-only launcher)
+VERSION                       <- installed launcher version
+manifest.json                 <- shipped SHA-256 fingerprints used by ZIP updates
 scripts\Start-ComputerUse.ps1 <- bootstrap: auto-update, portable tools, runtime, token, launch
+scripts\update_lib.ps1        <- hashing, manifest, diff and apply helpers
+scripts\New-Release.ps1       <- maintainer release builder (zip + SHA256SUMS)
 scripts\computer_use_mcp.py   <- the computer-use MCP server (44 tools)
 scripts\computer-use.instructions.md <- agent guide injected into every session
 scripts\selftest.py           <- -SelfTest implementation
 scripts\scratch_editor.py     <- throwaway Tk window the self-test types into
 scripts\scratch_uia.ps1       <- throwaway WinForms window with stable UIA controls
-scripts\update_selftest.ps1   <- offline tests: auto-update, update log pane, countdown, agent guide
+scripts\update_selftest.ps1   <- offline tests: auto-update, release updater, countdown, agent guide
 vendor\opencode\opencode.exe  <- portable OpenCode (compiled binary, embedded Bun)
 vendor\uv\uv.exe              <- portable uv (fetches Python/packages unless bundled)
 .runtime\tools                <- private Python + downloaded tool/uv cache
 .runtime\venv                 <- isolated venv (native MCP dependencies)
 .runtime\logs                 <- session log + per-call audit log
+.runtime\update               <- installed baseline, update state, last downloaded zip
+.runtime\backup               <- pre-update copies of files you had added
 ```
 
 The vendored OpenCode binary is MIT-licensed and unmodified; version pins are the

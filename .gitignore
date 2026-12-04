@@ -13,3 +13,7 @@ vendor/uv/
 # Python caches
 __pycache__/
 *.py[cod]
+
+# Release build output and conflict copies written by the updater
+dist/
+*.new

@@ -29,9 +29,14 @@
     git fetch/pull output is streamed in a bordered console pane; on success the
     launcher reports that the update is complete, clears the pane and continues.
     .runtime, vendor files and user data are preserved; local commits and
-    uncommitted edits are never overwritten. A ZIP download has no .git, so it
-    runs but does not auto-update; re-download it or clone with git. Use
-    -NoUpdate to skip the check.
+    uncommitted edits are never overwritten.
+
+    A folder without .git (for example a ZIP or release download) updates from
+    the latest GitHub release instead. It compares the shipped manifest.json
+    fingerprints with the files on disk: untouched files are replaced, locally
+    edited files are kept, and the upstream copy of a conflicting file is
+    written next to it with a .new suffix. .runtime, vendor and files you add
+    are never touched. Use -NoUpdate to skip the check.
 
     -ReadOnly (or --read-only) keeps the inspection tools but blocks every input,
     window and launch action inside the MCP server. Ctrl+Alt+F12 pauses
@@ -60,9 +65,15 @@
     server.
 
 .PARAMETER NoUpdate
-    Skip the startup check for newer commits on GitHub. Auto-update only
-    fast-forwards a clean checkout; local commits or uncommitted files are left
-    alone.
+    Skip the startup check for newer commits or releases on GitHub. Auto-update
+    only fast-forwards a clean checkout; local commits or uncommitted files are
+    left alone. A folder without git updates from the latest release and keeps
+    locally edited files.
+
+.PARAMETER Status
+    Print the installed version, which tracked files differ from the shipped
+    manifest, and whether a newer release exists, then exit without launching
+    OpenCode.
 
 .PARAMETER PrintConfig
     Print the session-only OpenCode configuration as JSON and exit without
@@ -99,6 +110,7 @@ param(
     [switch]$ReadOnly,
     [switch]$NoUpdate,
     [switch]$PrintConfig,
+    [switch]$Status,
     # Everything else (including `pair` and `-Directory <path>`) is parsed here.
     # Keeping a typed positional -Directory parameter would swallow `pair`.
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -126,6 +138,8 @@ for ($index = 0; $index -lt $rawArgs.Count; $index++) {
         $readOnlyMode = $true
     } elseif ($argument -ieq "--no-update") {
         $noUpdateMode = $true
+    } elseif ($argument -ieq "--status") {
+        $Status = $true
     } elseif ($argument -ieq "-Directory" -or $argument -ieq "--directory") {
         if ($index + 1 -ge $rawArgs.Count) {
             $directoryError = "-Directory requires a folder path."
@@ -150,6 +164,12 @@ $script:VenvPy = Join-Path $script:Venv "Scripts\python.exe"
 $script:ServerScript = Join-Path $PSScriptRoot "computer_use_mcp.py"
 $script:InstructionsPath = Join-Path $PSScriptRoot "computer-use.instructions.md"
 $script:LogDir = Join-Path $script:Runtime "logs"
+$script:ManifestPath = Join-Path $script:Root "manifest.json"
+$script:UpdateDir = Join-Path $script:Runtime "update"
+$script:BaselinePath = Join-Path $script:UpdateDir "installed.json"
+$script:StatePath = Join-Path $script:UpdateDir "state.json"
+$script:BackupRoot = Join-Path $script:Runtime "backup"
+$script:RepoSlug = "hailongcoding/Opencode-mutation"
 # Pinned toolchain. There is intentionally no update command; change these only
 # when you are prepared to re-test the whole stack.
 $script:OpenCodeVersion = "2.3.2"
@@ -179,6 +199,12 @@ function Fail {
     Write-Host ("`n[computer-use] {0}" -f $Message) -ForegroundColor Red
     exit 1
 }
+
+$script:UpdateLib = Join-Path $PSScriptRoot "update_lib.ps1"
+if (-not (Test-Path -LiteralPath $script:UpdateLib)) {
+    Fail "Missing $script:UpdateLib. Keep the scripts folder next to Computer-Use.cmd."
+}
+. $script:UpdateLib
 
 function Show-LauncherHeader {
     Write-Host ""
@@ -426,6 +452,318 @@ function Update-LauncherRepo {
     return
 }
 
+function Get-UpdateLatestRelease {
+    param([string]$Repo, [int]$TimeoutSec = 6)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol =
+            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+    $url = "https://api.github.com/repos/$Repo/releases/latest"
+    try {
+        $release = Invoke-RestMethod -Uri $url -TimeoutSec $TimeoutSec -Headers @{
+            "User-Agent" = "computer-use-launcher"
+            "Accept"     = "application/vnd.github+json"
+        }
+    } catch {
+        $status = 0
+        try { $status = [int]$_.Exception.Response.StatusCode } catch { }
+        if ($status -eq 404) {
+            return [pscustomobject]@{ status = "none"; message = "no releases yet" }
+        }
+        return [pscustomobject]@{ status = "error"; message = $_.Exception.Message }
+    }
+    $assets = @{}
+    foreach ($asset in @($release.assets)) {
+        $assets[[string]$asset.name] = [string]$asset.browser_download_url
+    }
+    return [pscustomobject]@{
+        status  = "ok"
+        version = (Format-UpdateVersion ([string]$release.tag_name))
+        tag     = [string]$release.tag_name
+        assets  = $assets
+        message = ""
+    }
+}
+
+function Show-LauncherStatus {
+    Write-Host ""
+    Write-Host "  Launcher status" -ForegroundColor Cyan
+    Write-Host "  ---------------" -ForegroundColor DarkCyan
+
+    $baseline = Read-UpdateManifest $script:BaselinePath
+    $source = "local baseline"
+    if (-not $baseline) {
+        $baseline = Read-UpdateManifest $script:ManifestPath
+        $source = "shipped manifest"
+    }
+    if (-not $baseline) {
+        if (Test-Path -LiteralPath (Join-Path $script:Root ".git")) {
+            Write-Step "Git checkout: use 'git status' for local changes; updates come from origin/main."
+        } else {
+            Write-Warn "No manifest found. Download a release once to enable update tracking."
+        }
+        return
+    }
+
+    Write-Step "Version:  v$($baseline.version) ($source)"
+    if ($baseline.repo) { Write-Step "Repo:     $($baseline.repo)" }
+    Write-Step "Baseline: $script:BaselinePath"
+    if (-not (Test-Path -LiteralPath $script:BaselinePath)) {
+        Write-Step "No local baseline yet; the shipped manifest is adopted on the next launch."
+    }
+    if (Test-Path -LiteralPath (Join-Path $script:Root ".git")) {
+        Write-Step "Note: this is a git checkout; the shipped manifest can lag behind main."
+    }
+
+    $modified = New-Object System.Collections.Generic.List[string]
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($key in ($baseline.files.Keys | Sort-Object)) {
+        $full = Join-Path $script:Root ($key -replace '/', [IO.Path]::DirectorySeparatorChar)
+        $fp = Get-UpdateFingerprint -Path $full -RelativePath $key
+        if (-not $fp) {
+            $missing.Add($key)
+        } elseif ($fp.sha256 -ne $baseline.files[$key].sha256) {
+            $modified.Add($key)
+        }
+    }
+
+    Write-Step "Tracked files: $($baseline.files.Count)"
+    if ($modified.Count -eq 0) {
+        Write-Step "Locally modified: none"
+    } else {
+        Write-Step "Locally modified ($($modified.Count)):"
+        foreach ($p in $modified) { Write-Host "    M $p" -ForegroundColor Yellow }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Step "Missing ($($missing.Count)):"
+        foreach ($p in $missing) { Write-Host "    ! $p" -ForegroundColor Yellow }
+    }
+
+    if ($noUpdateMode) {
+        Write-Step "Latest release: skipped (-NoUpdate)"
+        return
+    }
+    $repo = $script:RepoSlug
+    if ($baseline.repo) { $repo = $baseline.repo }
+    $release = Get-UpdateLatestRelease -Repo $repo
+    if ($release.status -eq "ok") {
+        if (Test-UpdateNewer $release.version $baseline.version) {
+            Write-Step "Latest release: v$($release.version) (update available)"
+        } else {
+            Write-Step "Latest release: v$($release.version) (up to date)"
+        }
+    } elseif ($release.status -eq "none") {
+        Write-Step "Latest release: none published yet"
+    } else {
+        Write-Warn "Latest release: unavailable ($($release.message))"
+    }
+}
+
+function Update-ReleaseFolder {
+    param(
+        [scriptblock]$OnUpdateStart,
+        [scriptblock]$OnLine,
+        [switch]$PassThru
+    )
+
+    $result = [pscustomobject]@{
+        Status  = "skipped"
+        Message = ""
+        Warning = $false
+        Before  = ""
+        After   = ""
+        Lines   = @()
+    }
+    if ($noUpdateMode) {
+        if ($PassThru) { return $result }
+        return
+    }
+
+    $baseline = Read-UpdateManifest $script:BaselinePath
+    if (-not $baseline) {
+        $baseline = Read-UpdateManifest $script:ManifestPath
+        if ($baseline) {
+            try {
+                New-Item -ItemType Directory -Force -Path $script:UpdateDir | Out-Null
+                Copy-Item -LiteralPath $script:ManifestPath -Destination $script:BaselinePath -Force
+            } catch {
+                $result.Message = "Update check skipped: could not create the local baseline."
+                $result.Warning = $true
+                if ($PassThru) { return $result }
+                return
+            }
+        }
+    }
+    if (-not $baseline) {
+        $result.Message = "Update check skipped: no manifest baseline (download a release once)."
+        if ($PassThru) { return $result }
+        return
+    }
+    $result.Before = $baseline.version
+
+    $repo = $script:RepoSlug
+    if ($baseline.repo) { $repo = $baseline.repo }
+    $release = Get-UpdateLatestRelease -Repo $repo
+    if ($release.status -eq "none") {
+        $result.Message = "No published release found; run scripts\New-Release.ps1 to publish one."
+        if ($PassThru) { return $result }
+        return
+    }
+    if ($release.status -ne "ok") {
+        $result.Message = "Update check skipped: GitHub releases are unreachable."
+        $result.Warning = $true
+        if ($PassThru) { return $result }
+        return
+    }
+    if (-not (Test-UpdateNewer $release.version $baseline.version)) {
+        $result.Status = "current"
+        $result.Message = "Launcher is up to date (v$($baseline.version))."
+        if ($PassThru) { return $result }
+        return
+    }
+
+    $zipName = "computer-use-$($release.version).zip"
+    if (-not $release.assets.ContainsKey($zipName)) {
+        $result.Message = "Update check skipped: release v$($release.version) has no $zipName asset."
+        $result.Warning = $true
+        if ($PassThru) { return $result }
+        return
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $addLine = {
+        param([string]$Line)
+        $lines.Add($Line)
+        if ($OnLine) { $null = & $OnLine $Line }
+    }
+
+    try {
+        New-Item -ItemType Directory -Force -Path $script:UpdateDir | Out-Null
+        $zipPath = Join-Path $script:UpdateDir $zipName
+        & $addLine "> update v$($baseline.version) -> v$($release.version)"
+        & $addLine "> download $zipName"
+        Save-Download $release.assets[$zipName] $zipPath
+
+        $sumsUrl = ""
+        if ($release.assets.ContainsKey("SHA256SUMS")) {
+            $sumsUrl = $release.assets["SHA256SUMS"]
+        }
+        if ($sumsUrl) {
+            $sumsPath = Join-Path $script:UpdateDir "SHA256SUMS"
+            Save-Download $sumsUrl $sumsPath
+            $line = Get-Content -LiteralPath $sumsPath -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match [regex]::Escape($zipName) } |
+                Select-Object -First 1
+            if ($line) {
+                $expected = ($line.Trim() -split '\s+')[0]
+                Assert-Sha256 $zipPath $expected "Release v$($release.version)"
+                & $addLine "  checksum ok"
+            } else {
+                & $addLine "  no checksum entry; verifying the manifest instead"
+            }
+        } else {
+            & $addLine "  no SHA256SUMS asset; verifying the manifest instead"
+        }
+
+        $staging = Join-Path $script:UpdateDir "staging"
+        Expand-Zip $zipPath $staging
+        $newManifest = Read-UpdateManifest (Join-Path $staging "manifest.json")
+        if (-not $newManifest) {
+            throw "The release has no readable manifest.json."
+        }
+        if ((Format-UpdateVersion $newManifest.version) -ne $release.version) {
+            throw "The release manifest says v$($newManifest.version), not v$($release.version)."
+        }
+
+        foreach ($key in $newManifest.files.Keys) {
+            $staged = Join-Path $staging ($key -replace '/', [IO.Path]::DirectorySeparatorChar)
+            $fp = Get-UpdateFingerprint -Path $staged -RelativePath $key
+            if (-not (Test-UpdateEqual $fp $newManifest.files[$key])) {
+                throw "The release file $key does not match its manifest."
+            }
+        }
+
+        $plan = Get-UpdatePlan -Root $script:Root `
+            -BaselineFiles $baseline.files -NewFiles $newManifest.files
+        & $addLine "  replace: $($plan.Replace.Count)"
+        & $addLine "  add: $($plan.Add.Count)"
+        & $addLine "  keep (locally modified): $($plan.Keep.Count + $plan.Conflict.Count)"
+        & $addLine "  remove: $($plan.Delete.Count)"
+        foreach ($entry in @($plan.Conflict)) {
+            & $addLine "  conflict: $($entry.path) (kept local; upstream copy is $($entry.path).new)"
+        }
+
+        if ($OnUpdateStart) { $null = & $OnUpdateStart }
+        $backupForVersion = Join-Path $script:BackupRoot $release.version
+        $apply = Invoke-UpdatePlan -Plan $plan -Root $script:Root `
+            -NewRoot $staging -BackupRoot $backupForVersion -Version $release.version
+
+        if ($apply.Errors.Count -gt 0) {
+            foreach ($errorLine in $apply.Errors) {
+                & $addLine "  error: $errorLine"
+            }
+            $result.Status = "failed"
+            $result.Warning = $true
+            $result.Message = "Update incomplete: $($apply.Errors.Count) file(s) could not be applied. The next launch will retry."
+            $result.Lines = $lines.ToArray()
+            if ($PassThru) { return $result }
+            return
+        }
+
+        $newManifestJson = Get-Content -LiteralPath (Join-Path $staging "manifest.json") -Raw -Encoding UTF8
+        $tmp = $script:BaselinePath + ".tmp"
+        [IO.File]::WriteAllText($tmp, $newManifestJson, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $script:BaselinePath -Force
+
+        $manifestTmp = $script:ManifestPath + ".tmp"
+        [IO.File]::WriteAllText($manifestTmp, $newManifestJson, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $manifestTmp -Destination $script:ManifestPath -Force
+
+        $state = [ordered]@{
+            version     = $release.version
+            installedAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+            source      = "release"
+            replaced    = $apply.Replaced
+            added       = $apply.Added
+            kept        = $apply.Kept
+            conflicts   = $apply.Conflicts
+            removed     = $apply.Deleted
+        }
+        [IO.File]::WriteAllText(
+            $script:StatePath,
+            (($state | ConvertTo-Json -Depth 4) + "`n"),
+            (New-Object Text.UTF8Encoding($false))
+        )
+
+        $zipKeep = Join-Path $script:UpdateDir "last.zip"
+        Move-Item -LiteralPath $zipPath -Destination $zipKeep -Force
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+
+        $parts = @()
+        if ($apply.Replaced -gt 0) { $parts += "$($apply.Replaced) replaced" }
+        if ($apply.Added -gt 0) { $parts += "$($apply.Added) added" }
+        if ($apply.Restored -gt 0) { $parts += "$($apply.Restored) restored" }
+        if ($apply.Kept -gt 0) { $parts += "$($apply.Kept) kept" }
+        if ($apply.Conflicts -gt 0) { $parts += "$($apply.Conflicts) conflict" }
+        if ($apply.Deleted -gt 0) { $parts += "$($apply.Deleted) removed" }
+        if ($parts.Count -eq 0) { $parts += "no file changes" }
+
+        $result.Status = "updated"
+        $result.After = $release.version
+        $result.Message = "Updated to v$($release.version) ($($parts -join ', ')). Server changes apply now; launcher changes next run."
+        $result.Lines = $lines.ToArray()
+        if ($PassThru) { return $result }
+        return
+    } catch {
+        $result.Status = "failed"
+        $result.Warning = $true
+        $result.Message = "Update failed: $($_.Exception.Message). Continuing with the local version."
+        $result.Lines = $lines.ToArray()
+        if ($PassThru) { return $result }
+        return
+    }
+}
+
 if ($directoryError) { Fail $directoryError }
 
 # PowerShell 5.1 turns native stderr into a terminating error when
@@ -647,11 +985,22 @@ function Resolve-Uv {
 }
 
 # --------------------------------------------------------------- prerequisites
+if ($Status) {
+    Show-LauncherStatus
+    exit 0
+}
 Show-LauncherHeader
 if (-not $noUpdateMode) { Write-Step "Checking GitHub for launcher updates..." }
-$updateResult = Update-LauncherRepo -PassThru `
-    -OnUpdateStart { Show-UpdatePanel "LAUNCHER UPDATE LOG" } `
-    -OnLine { param([string]$Line) Write-UpdateLog $Line }
+$isGitCheckout = Test-Path -LiteralPath (Join-Path $script:Root ".git")
+$updateResult = if ($isGitCheckout) {
+    Update-LauncherRepo -PassThru `
+        -OnUpdateStart { Show-UpdatePanel "LAUNCHER UPDATE LOG" } `
+        -OnLine { param([string]$Line) Write-UpdateLog $Line }
+} else {
+    Update-ReleaseFolder -PassThru `
+        -OnUpdateStart { Show-UpdatePanel "LAUNCHER UPDATE LOG" } `
+        -OnLine { param([string]$Line) Write-UpdateLog $Line }
+}
 if ($updateResult) {
     switch ($updateResult.Status) {
         "updated" {

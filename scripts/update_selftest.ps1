@@ -1,17 +1,24 @@
 # Regression test for the launcher's auto-update logic.
-# Creates a throwaway bare origin + clone, extracts Update-LauncherRepo from
-# Start-ComputerUse.ps1, and proves:
+# Creates a throwaway bare origin + clone, extracts Update-LauncherRepo and
+# Update-ReleaseFolder from Start-ComputerUse.ps1, and proves:
 #   * a clean checkout strictly behind origin is fast-forwarded
 #   * .runtime user data survives the update
 #   * the update opens the log pane and streams the git fetch/pull output
 #   * an up-to-date checkout reports "current"
 #   * a dirty checkout is never overwritten
 #   * a diverged checkout (local commits) is never merged or reset
-#   * a ZIP-style folder without .git is skipped and left alone
+#   * a ZIP-style folder without .git is skipped by the git path
 #   * -NoUpdate skips the check and reports "skipped"
+#   * the release updater adopts the shipped manifest on first run
+#   * a folder with no manifest and no baseline skips cleanly
+#   * a release replaces untouched files, keeps edits, writes .new conflicts,
+#     adds new files, restores deleted ones and backs up user collisions
+#   * text hashes ignore CRLF/BOM changes; binary hashes use raw bytes
+#   * the release zip is flat, self-excluding and checksummed
 #   * the startup countdown accepts any key and skips redirected input
 #   * the agent guide chooses the best route, explores, and covers COM trade-offs
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "update_lib.ps1")
 
 $launcher = Join-Path $PSScriptRoot "Start-ComputerUse.ps1"
 $tokens = $null
@@ -65,6 +72,17 @@ function Commit-And-Push {
     Invoke-Git $Repo @("add", "-A") | Out-Null
     Invoke-Git $Repo @("commit", "-m", $Message) | Out-Null
     Invoke-Git $Repo @("push", "origin", "main") | Out-Null
+}
+
+function Write-TextFile {
+    param([string]$Path, [string]$Text)
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    [IO.File]::WriteAllText(
+        $Path, $Text, (New-Object Text.UTF8Encoding($false))
+    )
 }
 
 if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -196,6 +214,359 @@ try {
     Check "non-git folder left untouched" (
         (Get-Content $zipFile -Raw).Trim() -eq "download"
     )
+
+    # ---- manifest / release updater ------------------------------------------------
+    $releaseRoot = Join-Path $base "release-root"
+    $newRoot = Join-Path $base "release-new"
+    $backupRoot = Join-Path $base "release-backup"
+    New-Item -ItemType Directory -Path $releaseRoot, $newRoot -Force | Out-Null
+
+    Write-TextFile (Join-Path $releaseRoot "README.md") "# v1`n"
+    Write-TextFile (Join-Path $releaseRoot "VERSION") "1.0.0`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\keep.ps1") "Write-Host 'v1'`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\solo.ps1") "Write-Host 'solo'`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\gone.ps1") "Write-Host 'gone'`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\remove.ps1") "Write-Host 'remove'`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\crlf.ps1") "Write-Host 'crlf'`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\restore.ps1") "Write-Host 'restore v1'`n"
+
+    $v1Paths = @(
+        "README.md", "VERSION", "scripts/keep.ps1", "scripts/solo.ps1",
+        "scripts/gone.ps1", "scripts/remove.ps1", "scripts/crlf.ps1",
+        "scripts/restore.ps1"
+    )
+    $v1 = New-UpdateManifest -Root $releaseRoot -Version "1.0.0" -Repo "test/repo" -Paths $v1Paths
+    $v1Path = Join-Path $releaseRoot "manifest.json"
+    $v1 | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $v1Path -Encoding UTF8
+    $v1Read = Read-UpdateManifest $v1Path
+    Check "manifest reads back" (
+        $v1Read -and $v1Read.version -eq "1.0.0" -and $v1Read.files.Count -eq 8
+    ) $(if ($v1Read) { "$($v1Read.files.Count) files" } else { "unreadable" })
+    Check "manifest excludes itself" (-not $v1Read.files.ContainsKey("manifest.json"))
+    Check "manifest includes VERSION" ($v1Read.files.ContainsKey("VERSION"))
+    Check "manifest excludes runtime" (-not (Test-UpdateTrackedPath ".runtime/secret.txt"))
+
+    # Local changes: one edit, one same-content edit, one CRLF-only change,
+    # one user-added file, two deletions.
+    Write-TextFile (Join-Path $releaseRoot "README.md") "# v1 local edit`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\solo.ps1") "Write-Host 'local solo'`n"
+    Write-TextFile (Join-Path $releaseRoot "scripts\crlf.ps1") "Write-Host 'crlf'`r`n"
+    Write-TextFile (Join-Path $releaseRoot "notes.txt") "my notes`n"
+    Remove-Item (Join-Path $releaseRoot "scripts\gone.ps1") -Force
+    Remove-Item (Join-Path $releaseRoot "scripts\restore.ps1") -Force
+
+    Write-TextFile (Join-Path $newRoot "README.md") "# v2`n"
+    Write-TextFile (Join-Path $newRoot "VERSION") "1.1.0`n"
+    Write-TextFile (Join-Path $newRoot "notes.txt") "upstream notes`n"
+    Write-TextFile (Join-Path $newRoot "scripts\keep.ps1") "Write-Host 'v2'`n"
+    Write-TextFile (Join-Path $newRoot "scripts\solo.ps1") "Write-Host 'solo'`n"
+    Write-TextFile (Join-Path $newRoot "scripts\new.ps1") "Write-Host 'new'`n"
+    Write-TextFile (Join-Path $newRoot "scripts\crlf.ps1") "Write-Host 'crlf v2'`n"
+    Write-TextFile (Join-Path $newRoot "scripts\restore.ps1") "Write-Host 'restore v2'`n"
+    $v2Paths = @(
+        "README.md", "VERSION", "notes.txt", "scripts/keep.ps1",
+        "scripts/solo.ps1", "scripts/new.ps1", "scripts/crlf.ps1",
+        "scripts/restore.ps1"
+    )
+    $v2 = New-UpdateManifest -Root $newRoot -Version "1.1.0" -Repo "test/repo" -Paths $v2Paths
+    $v2Path = Join-Path $newRoot "manifest.json"
+    $v2 | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $v2Path -Encoding UTF8
+    $v2Read = Read-UpdateManifest $v2Path
+
+    $plan = Get-UpdatePlan -Root $releaseRoot -BaselineFiles $v1Read.files -NewFiles $v2Read.files
+    $replacePaths = @($plan.Replace | ForEach-Object { $_.path })
+    $keepPaths = @($plan.Keep | ForEach-Object { $_.path })
+    $conflictPaths = @($plan.Conflict | ForEach-Object { $_.path })
+    $addPaths = @($plan.Add | ForEach-Object { $_.path })
+    $backupPaths = @($plan.Backup | ForEach-Object { $_.path })
+    $deletePaths = @($plan.Delete | ForEach-Object { $_.path })
+    $removedPaths = @($plan.Removed | ForEach-Object { $_.path })
+    $restorePaths = @($plan.Restore | ForEach-Object { $_.path })
+
+    Check "plan replaces untouched file" ($replacePaths -contains "scripts/keep.ps1")
+    Check "plan ignores CRLF-only change" (
+        $replacePaths -contains "scripts/crlf.ps1" -and
+        $keepPaths -notcontains "scripts/crlf.ps1"
+    )
+    Check "plan keeps local edit with unchanged upstream" ($keepPaths -contains "scripts/solo.ps1")
+    Check "plan reports both-sides edit" ($conflictPaths -contains "README.md")
+    Check "plan adds new file" ($addPaths -contains "scripts/new.ps1")
+    Check "plan backs up user file at new path" ($backupPaths -contains "notes.txt")
+    Check "plan deletes untouched removed file" ($deletePaths -contains "scripts/remove.ps1")
+    Check "plan notes locally deleted removed file" ($removedPaths -contains "scripts/gone.ps1")
+    Check "plan restores locally deleted file" ($restorePaths -contains "scripts/restore.ps1")
+
+    $apply = Invoke-UpdatePlan -Plan $plan -Root $releaseRoot `
+        -NewRoot $newRoot -BackupRoot $backupRoot -Version "1.1.0"
+    Check "apply completed without errors" ($apply.Errors.Count -eq 0) "$($apply.Errors.Count) error(s)"
+    Check "apply replaced untouched file" (
+        (Get-Content (Join-Path $releaseRoot "scripts\keep.ps1") -Raw).Trim() -eq "Write-Host 'v2'"
+    )
+    Check "apply kept local edit" (
+        (Get-Content (Join-Path $releaseRoot "scripts\solo.ps1") -Raw).Trim() -eq "Write-Host 'local solo'"
+    )
+    Check "apply wrote .new conflict" (
+        (Test-Path (Join-Path $releaseRoot "README.md.new")) -and
+        ((Get-Content (Join-Path $releaseRoot "README.md.new") -Raw).Trim() -eq "# v2")
+    )
+    Check "apply kept local README" (
+        (Get-Content (Join-Path $releaseRoot "README.md") -Raw).Trim() -eq "# v1 local edit"
+    )
+    Check "apply added new file" (Test-Path (Join-Path $releaseRoot "scripts\new.ps1"))
+    Check "apply took upstream user-path file" (
+        (Get-Content (Join-Path $releaseRoot "notes.txt") -Raw).Trim() -eq "upstream notes"
+    )
+    Check "apply backed up user notes" (
+        (Test-Path (Join-Path $backupRoot "notes.txt")) -and
+        ((Get-Content (Join-Path $backupRoot "notes.txt") -Raw).Trim() -eq "my notes")
+    )
+    Check "apply removed untouched file" (-not (Test-Path (Join-Path $releaseRoot "scripts\remove.ps1")))
+    Check "apply left deleted removed file absent" (-not (Test-Path (Join-Path $releaseRoot "scripts\gone.ps1")))
+    Check "apply restored deleted file" (
+        (Get-Content (Join-Path $releaseRoot "scripts\restore.ps1") -Raw).Trim() -eq "Write-Host 'restore v2'"
+    )
+    Check "apply updated VERSION" (
+        (Get-Content (Join-Path $releaseRoot "VERSION") -Raw).Trim() -eq "1.1.0"
+    )
+
+    $plan2 = Get-UpdatePlan -Root $releaseRoot -BaselineFiles $v1Read.files -NewFiles $v2Read.files
+    Check "second pass is idempotent" (
+        $plan2.Replace.Count -eq 0 -and $plan2.Add.Count -eq 0 -and
+        $plan2.Delete.Count -eq 0 -and $plan2.Restore.Count -eq 0
+    ) "replace=$($plan2.Replace.Count) add=$($plan2.Add.Count) delete=$($plan2.Delete.Count)"
+
+    Check "version compare handles v prefix" (Test-UpdateNewer "v1.0.1" "1.0.0")
+    Check "version compare rejects equal" (-not (Test-UpdateNewer "v1.0.0" "1.0.0"))
+    Check "version compare handles minor" (Test-UpdateNewer "1.10.0" "1.9.0")
+
+    # Release bundle: flat zip, manifest included, checksums, no self-hash.
+    $bundleRoot = Join-Path $base "bundle-root"
+    New-Item -ItemType Directory -Path $bundleRoot -Force | Out-Null
+    Write-TextFile (Join-Path $bundleRoot "README.md") "# bundle`n"
+    Write-TextFile (Join-Path $bundleRoot "VERSION") "0.1.0`n"
+    Write-TextFile (Join-Path $bundleRoot "scripts\a.ps1") "Write-Host 'a'`n"
+    Invoke-Git $bundleRoot @("init", "--initial-branch=main") | Out-Null
+    Invoke-Git $bundleRoot @("config", "user.email", "selftest@example.invalid") | Out-Null
+    Invoke-Git $bundleRoot @("config", "user.name", "Update Selftest") | Out-Null
+    Invoke-Git $bundleRoot @("add", "-A") | Out-Null
+    Invoke-Git $bundleRoot @("commit", "-m", "bundle") | Out-Null
+    $bundleOut = Join-Path $base "bundle-dist"
+    $bundle = New-ReleaseBundle -Root $bundleRoot -Version "0.1.0" `
+        -Repo "test/repo" -OutputDir $bundleOut
+    Check "release zip built" (Test-Path $bundle.Zip)
+    Check "release manifest built" (Test-Path $bundle.Manifest)
+    Check "release version written" (
+        (Get-Content (Join-Path $bundleRoot "VERSION") -Raw).Trim() -eq "0.1.0"
+    )
+    Check "release manifest count" (
+        (Read-UpdateManifest $bundle.Manifest).files.Count -eq 3
+    )
+    Check "release checksum written" (
+        (Get-Content $bundle.Sums -Raw) -match [regex]::Escape($bundle.Sha256)
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($bundle.Zip)
+    try { $zipNames = @($zip.Entries | ForEach-Object { $_.FullName }) } finally { $zip.Dispose() }
+    Check "release zip is flat" (
+        $zipNames -contains "manifest.json" -and
+        $zipNames -contains "scripts/a.ps1" -and
+        -not ($zipNames | Where-Object { $_ -match '^bundle-root/' })
+    )
+    Check "release manifest excludes itself" (
+        -not (Read-UpdateManifest $bundle.Manifest).files.ContainsKey("manifest.json")
+    )
+
+    # Binary files hash raw bytes; CRLF inside them is data, not line endings.
+    $binDir = Join-Path $base "binary"
+    New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+    $binPath = Join-Path $binDir "blob.bin"
+    [IO.File]::WriteAllBytes($binPath, [byte[]](1, 2, 13, 10, 3))
+    $binA = Get-UpdateFingerprint -Path $binPath -RelativePath "blob.bin"
+    [IO.File]::WriteAllBytes($binPath, [byte[]](1, 2, 10, 3))
+    $binB = Get-UpdateFingerprint -Path $binPath -RelativePath "blob.bin"
+    Check "binary hash uses raw bytes" (-not (Test-UpdateEqual $binA $binB))
+    Check "binary size is raw length" ($binA.size -eq 5)
+    [IO.File]::WriteAllBytes($binPath, [byte[]](1, 2, 13, 10, 3))
+    $binC = Get-UpdateFingerprint -Path $binPath -RelativePath "blob.bin"
+    Check "binary hash is stable" (Test-UpdateEqual $binA $binC)
+
+    # ---- launcher release path (Update-ReleaseFolder) -------------------------------
+    $releaseAst = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq "Update-ReleaseFolder"
+    }, $true)
+    Check "launcher has Update-ReleaseFolder" ($null -ne $releaseAst)
+    if ($releaseAst) {
+        Invoke-Expression $releaseAst.Extent.Text
+
+        $script:MockRelease = $null
+        $script:AssetMap = @{}
+        function Get-UpdateLatestRelease {
+            param([string]$Repo, [int]$TimeoutSec = 6)
+            return $script:MockRelease
+        }
+        function Save-Download {
+            param([string]$Url, [string]$Path)
+            Copy-Item -LiteralPath $script:AssetMap[$Url] -Destination $Path -Force
+        }
+        function Assert-Sha256 {
+            param([string]$Path, [string]$Expected, [string]$Label)
+            $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+            if ($actual -ne $Expected.ToUpperInvariant()) {
+                throw "$Label checksum mismatch"
+            }
+        }
+        function Expand-Zip {
+            param([string]$Zip, [string]$Destination)
+            if (Test-Path -LiteralPath $Destination) {
+                Remove-Item -LiteralPath $Destination -Recurse -Force
+            }
+            [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Destination)
+        }
+        function New-UpdateLayout {
+            param([string]$Root)
+            $script:Root = $Root
+            $script:Runtime = Join-Path $Root ".runtime"
+            $script:UpdateDir = Join-Path $script:Runtime "update"
+            $script:BaselinePath = Join-Path $script:UpdateDir "installed.json"
+            $script:StatePath = Join-Path $script:UpdateDir "state.json"
+            $script:BackupRoot = Join-Path $script:Runtime "backup"
+            $script:ManifestPath = Join-Path $Root "manifest.json"
+            $script:RepoSlug = "test/repo"
+            $script:noUpdateMode = $false
+            New-Item -ItemType Directory -Path $Root -Force | Out-Null
+        }
+
+        # No shipped manifest and no baseline: skip cleanly, touch nothing.
+        $emptyRoot = Join-Path $base "release-empty"
+        New-UpdateLayout $emptyRoot
+        $empty = Update-ReleaseFolder -PassThru
+        Check "no manifest reports skipped" ($empty.Status -eq "skipped") $empty.Message
+        Check "no manifest writes no baseline" (-not (Test-Path -LiteralPath $script:BaselinePath))
+
+        # Shipped manifest, no local baseline: adopt it, then compare.
+        $firstRoot = Join-Path $base "release-first"
+        New-UpdateLayout $firstRoot
+        Write-TextFile (Join-Path $firstRoot "README.md") "# first`n"
+        $firstManifest = New-UpdateManifest -Root $firstRoot -Version "1.0.0" `
+            -Repo "test/repo" -Paths @("README.md")
+        Write-TextFile (Join-Path $firstRoot "manifest.json") (
+            ($firstManifest | ConvertTo-Json -Depth 8) + "`n"
+        )
+        $script:MockRelease = [pscustomobject]@{
+            status = "ok"; version = "1.0.0"; tag = "v1.0.0"; assets = @{}; message = ""
+        }
+        $first = Update-ReleaseFolder -PassThru
+        Check "first run adopts shipped manifest" (
+            (Test-Path -LiteralPath $script:BaselinePath) -and
+            (Read-UpdateManifest $script:BaselinePath).version -eq "1.0.0"
+        )
+        Check "first run reports current" ($first.Status -eq "current") $first.Status
+
+        # No published release: skip without error.
+        $script:MockRelease = [pscustomobject]@{
+            status = "none"; version = ""; tag = ""; assets = @{}; message = "no releases yet"
+        }
+        $none = Update-ReleaseFolder -PassThru
+        Check "missing release reports skipped" ($none.Status -eq "skipped") $none.Message
+
+        # Full release: verify checksum, apply, keep edits, write .new, advance baseline.
+        $relRoot = Join-Path $base "release-src"
+        $installRoot = Join-Path $base "release-install"
+        New-Item -ItemType Directory -Path $relRoot, $installRoot -Force | Out-Null
+        Write-TextFile (Join-Path $relRoot "README.md") "# v2`n"
+        Write-TextFile (Join-Path $relRoot "VERSION") "1.1.0`n"
+        Write-TextFile (Join-Path $relRoot "scripts\keep.ps1") "Write-Host 'v2'`n"
+        Write-TextFile (Join-Path $relRoot "scripts\local.ps1") "Write-Host 'same'`n"
+        Write-TextFile (Join-Path $relRoot "scripts\conflict.ps1") "Write-Host 'upstream v2'`n"
+        Write-TextFile (Join-Path $relRoot "scripts\new.ps1") "Write-Host 'new'`n"
+        Write-TextFile (Join-Path $relRoot "scripts\collide.ps1") "Write-Host 'upstream collide'`n"
+
+        Write-TextFile (Join-Path $installRoot "README.md") "# v1`n"
+        Write-TextFile (Join-Path $installRoot "VERSION") "1.0.0`n"
+        Write-TextFile (Join-Path $installRoot "scripts\keep.ps1") "Write-Host 'v1'`n"
+        Write-TextFile (Join-Path $installRoot "scripts\local.ps1") "Write-Host 'same'`n"
+        Write-TextFile (Join-Path $installRoot "scripts\conflict.ps1") "Write-Host 'v1'`n"
+        Write-TextFile (Join-Path $installRoot "scripts\collide.ps1") "Write-Host 'my collide'`n"
+        Write-TextFile (Join-Path $installRoot "notes.txt") "my notes`n"
+        Write-TextFile (Join-Path $installRoot ".runtime\user.txt") "keep`n"
+        $installManifest = New-UpdateManifest -Root $installRoot -Version "1.0.0" `
+            -Repo "test/repo" -Paths @(
+                "README.md", "VERSION", "scripts/keep.ps1", "scripts/local.ps1",
+                "scripts/conflict.ps1"
+            )
+        Write-TextFile (Join-Path $installRoot "manifest.json") (
+            ($installManifest | ConvertTo-Json -Depth 8) + "`n"
+        )
+        # Local edits after the baseline was shipped.
+        Write-TextFile (Join-Path $installRoot "scripts\local.ps1") "Write-Host 'local edit'`n"
+        Write-TextFile (Join-Path $installRoot "scripts\conflict.ps1") "Write-Host 'local edit'`n"
+
+        $releaseOut = Join-Path $base "release-assets"
+        $relBundle = New-ReleaseBundle -Root $relRoot -Version "1.1.0" `
+            -Repo "test/repo" -OutputDir $releaseOut
+        $script:AssetMap = @{
+            "https://example.invalid/computer-use-1.1.0.zip" = $relBundle.Zip
+            "https://example.invalid/SHA256SUMS"            = $relBundle.Sums
+        }
+        $script:MockRelease = [pscustomobject]@{
+            status  = "ok"
+            version = "1.1.0"
+            tag     = "v1.1.0"
+            assets  = @{
+                "computer-use-1.1.0.zip" = "https://example.invalid/computer-use-1.1.0.zip"
+                "SHA256SUMS"             = "https://example.invalid/SHA256SUMS"
+            }
+            message = ""
+        }
+        New-UpdateLayout $installRoot
+        $up = Update-ReleaseFolder -PassThru
+        Check "release update reports updated" ($up.Status -eq "updated") $up.Message
+        Check "release replaced untouched file" (
+            (Get-Content (Join-Path $installRoot "README.md") -Raw).Trim() -eq "# v2"
+        )
+        Check "release kept local edit" (
+            (Get-Content (Join-Path $installRoot "scripts\local.ps1") -Raw).Trim() -eq "Write-Host 'local edit'"
+        )
+        Check "release kept conflicting local file" (
+            (Get-Content (Join-Path $installRoot "scripts\conflict.ps1") -Raw).Trim() -eq "Write-Host 'local edit'"
+        )
+        Check "release wrote .new conflict" (
+            (Test-Path (Join-Path $installRoot "scripts\conflict.ps1.new")) -and
+            ((Get-Content (Join-Path $installRoot "scripts\conflict.ps1.new") -Raw).Trim() -eq "Write-Host 'upstream v2'")
+        )
+        Check "release added new file" (Test-Path (Join-Path $installRoot "scripts\new.ps1"))
+        Check "release left user file alone" (
+            (Get-Content (Join-Path $installRoot "notes.txt") -Raw).Trim() -eq "my notes"
+        )
+        Check "release left runtime alone" (
+            (Get-Content (Join-Path $installRoot ".runtime\user.txt") -Raw).Trim() -eq "keep"
+        )
+        $backupFile = Join-Path $script:BackupRoot "1.1.0\scripts\collide.ps1"
+        Check "release backed up user collision" (
+            (Test-Path -LiteralPath $backupFile) -and
+            ((Get-Content -LiteralPath $backupFile -Raw).Trim() -eq "Write-Host 'my collide'")
+        )
+        Check "release advanced baseline" (
+            (Read-UpdateManifest $script:BaselinePath).version -eq "1.1.0"
+        )
+        Check "release advanced shipped manifest" (
+            (Read-UpdateManifest $script:ManifestPath).version -eq "1.1.0"
+        )
+        Check "release wrote state file" (Test-Path -LiteralPath $script:StatePath)
+        $again = Update-ReleaseFolder -PassThru
+        Check "release retry is current" ($again.Status -eq "current") $again.Status
+
+        # -NoUpdate must not touch the network or the folder.
+        $script:noUpdateMode = $true
+        $script:MockRelease = [pscustomobject]@{
+            status = "ok"; version = "9.9.9"; tag = "v9.9.9"; assets = @{}; message = ""
+        }
+        $skipped = Update-ReleaseFolder -PassThru
+        Check "-NoUpdate release skipped" ($skipped.Status -eq "skipped")
+        $script:noUpdateMode = $false
+    }
 
     $guide = Join-Path $PSScriptRoot "computer-use.instructions.md"
     $guideText = if (Test-Path $guide) { Get-Content $guide -Raw } else { "" }
