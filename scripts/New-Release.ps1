@@ -129,10 +129,21 @@ if (-not $Commit) {
 
 & $git.Source -C $Root add -- VERSION manifest.json
 if ($LASTEXITCODE -ne 0) { throw "git add failed." }
-& $git.Source -C $Root commit -m "Release v$Version"
-if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
-& $git.Source -C $Root tag "v$Version"
-if ($LASTEXITCODE -ne 0) { throw "git tag failed." }
+$staged = @(& $git.Source -C $Root diff --cached --name-only)
+if ($staged.Count -gt 0) {
+    & $git.Source -C $Root commit -m "Release v$Version"
+    if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
+} else {
+    Write-Host "  VERSION and manifest.json are already committed."
+}
+$tagName = "v$Version"
+$existingTag = @(& $git.Source -C $Root tag --list $tagName)
+if ($existingTag.Count -eq 0) {
+    & $git.Source -C $Root tag $tagName
+    if ($LASTEXITCODE -ne 0) { throw "git tag failed." }
+} else {
+    Write-Host ("  tag {0} already exists." -f $tagName)
+}
 Write-Host ("  committed and tagged v{0}" -f $Version)
 
 if (-not $Publish) {

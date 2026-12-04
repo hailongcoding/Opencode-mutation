@@ -2,7 +2,7 @@
     "manifestVersion":  1,
     "version":  "1.0.0",
     "repo":  "hailongcoding/Opencode-mutation",
-    "generated":  "2026-12-04T14:22:52Z",
+    "generated":  "2026-12-04T14:25:34Z",
     "files":  {
                   ".gitignore":  {
                                      "sha256":  "0ba4611847e6782343e9b87f031ed2d1bb942b321482a66e59617dcd5f45183e",
@@ -25,8 +25,8 @@
                                                                "size":  13342
                                                            },
                   "scripts/New-Release.ps1":  {
-                                                  "sha256":  "8793a4e67bd576d9110b87026a5305c57980e2c32f478908c837d9cc7540463a",
-                                                  "size":  5506
+                                                  "sha256":  "2daa8f03a9a847d8b5bab9ac64a691d179e8d295f8633c5d49947da9e0b547a6",
+                                                  "size":  5871
                                               },
                   "scripts/scratch_editor.py":  {
                                                     "sha256":  "d1eedb968c90569c450d342225c9687fc29fbfce435a2a1d3378b2a0bb36fcb6",
