@@ -782,6 +782,32 @@ def _rank_title_matches(matches: list[dict], needle: str) -> list[dict]:
     return sorted(matches, key=rank)
 
 
+def _parse_window_query(query: str) -> tuple[str, int | None]:
+    """Split a window query into a lower-case title needle or an hwnd.
+
+    Accepts "hwnd:1234", bare "1234", or any title substring. An hwnd is useful
+    for browser tabs and editors whose title changes while you work; `explore`
+    and `list_windows` print it.
+    """
+    text = (query or "").strip()
+    if text.lower().startswith("hwnd:"):
+        text = text[5:].strip()
+    if text.isdigit():
+        return "", int(text)
+    return text.lower(), None
+
+
+def _match_windows(query: str) -> list[dict]:
+    """Visible windows matching a title substring or an hwnd query."""
+    windows = _list_windows()
+    needle, hwnd = _parse_window_query(query)
+    if hwnd is not None:
+        return [w for w in windows if w["hwnd"] == hwnd]
+    if not needle:
+        return []
+    return [w for w in windows if needle in w["title"].lower()]
+
+
 def _force_foreground(hwnd: int) -> bool:
     """SetForegroundWindow refuses in many cases; use the AttachThreadInput workaround."""
     u = _user32()
@@ -858,13 +884,13 @@ def _focus_hwnd(
 def _focus_window(substring: str) -> tuple[bool, str]:
     if not IS_WINDOWS:
         return False, "window focus is only implemented on Windows"
-    needle = (substring or "").strip().lower()
-    if not needle:
+    needle, hwnd = _parse_window_query(substring)
+    if not needle and hwnd is None:
         return False, "title must not be empty"
-    matches = [w for w in _list_windows() if needle in w["title"].lower()]
+    matches = _match_windows(substring)
     if not matches:
-        return False, f"no visible window title contains {substring!r}"
-    target = _rank_title_matches(matches, needle)[0]
+        return False, f"no visible window matching {substring!r}"
+    target = matches[0] if hwnd is not None else _rank_title_matches(matches, needle)[0]
     return _focus_hwnd(
         target["hwnd"], target["title"], target["offscreen"], target["minimized"]
     )
@@ -921,8 +947,14 @@ def _uia_desktop():
 
 def _pick_window(substring: str = "") -> dict | None:
     windows = _list_windows()
-    needle = (substring or "").strip().lower()
-    if needle:
+    query = (substring or "").strip()
+    if query:
+        needle, hwnd = _parse_window_query(query)
+        if hwnd is not None:
+            matches = [w for w in windows if w["hwnd"] == hwnd]
+            return matches[0] if matches else None
+        if not needle:
+            return None
         matches = [w for w in windows if needle in w["title"].lower()]
         if not matches:
             return None
@@ -1958,8 +1990,13 @@ destination, window)`; it uses live element centers and always releases the mous
 
 If an app exposes no useful tree, fall back to the screenshot: coordinates you pass
 to click/drag/scroll are in the last screenshot's image space (possibly downscaled)
-and are mapped back to the right monitor or window automatically.
+and are mapped back to the right monitor or window automatically. Canvas editors
+(Canva, Figma) usually expose panels and toolbars but not the design objects:
+re-screenshot after a zoom or selection change, and use element actions for panels.
 `scroll(target=..., window=...)` places the wheel over a specific pane or list.
+Window titles change while you work; read `hwnd` from `explore`/`list_windows` and
+pass `window="hwnd:1234"` to keep targeting the same window. `type_text` pastes
+non-ASCII text automatically (and restores the clipboard).
 
 Waits: `wait_for_window` and `wait_for_element` accept `state="appear" | "close"`
 (and elements also `enabled` / `disabled`); `wait_for_idle` waits for the window
@@ -2015,8 +2052,9 @@ def screenshot(
 
     monitor: 0 = primary, 1..N = that monitor (see screen_info), -1 = all monitors.
     region: optional [left, top, right, bottom] in screen pixels (overrides monitor).
-    window: optional title substring; captures that window even if it is behind
-    other windows (overrides monitor/region).
+    window: optional title substring, or "hwnd:<id>" from list_windows/explore;
+    captures that window even if it is behind other windows (overrides
+    monitor/region).
     Coordinates for click/drag/scroll refer to this image's pixels.
     Set ocr=True to also get text recognized from the screen (if Tesseract is installed).
     """
@@ -2136,7 +2174,8 @@ def click(
 ) -> str:
     """Click at (x, y) in the last screenshot's pixel space.
 
-    button: left|right|middle. modifiers: optional ctrl, shift, alt or win,
+    button: left|right|middle. clicks=2 double-clicks or opens an item (there is
+    no separate double_click tool). modifiers: optional ctrl, shift, alt or win,
     for example "ctrl+shift" for multi-select or range selection.
     """
     button = button if button in {"left", "right", "middle"} else "left"
@@ -2272,9 +2311,41 @@ def scroll(
     return f"scrolled {notches} {axis} notch(es) {place}"
 
 
-def _type_text_impl(text: str, press_enter: bool = False) -> int:
+def _paste_text(text: str) -> None:
+    """Paste text with Ctrl+V and restore the previous clipboard text afterwards."""
+    previous: str | None = None
+    try:
+        previous = _clipboard_get()
+    except OSError:
+        previous = None
+    try:
+        _clipboard_set(text)
+    except OSError:
+        if _clipboard_fallback("set", text) is None:
+            raise
+    time.sleep(0.12)
+    pyautogui.hotkey("ctrl", "v")
+    # Give the target time to read the clipboard before restoring it.
+    time.sleep(0.3)
+    if previous:
+        try:
+            _clipboard_set(previous)
+        except OSError:
+            pass
+
+
+def _type_text_impl(text: str, press_enter: bool = False, method: str = "keys") -> int:
     """Type text into the focused control. Returns the number of characters sent."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    method = (method or "keys").strip().lower()
+    if method not in {"auto", "keys", "paste"}:
+        method = "auto"
+    if text and (method == "paste" or (method == "auto" and any(ord(ch) > 127 for ch in text))):
+        _paste_text(text)
+        if press_enter:
+            pyautogui.press("enter")
+        time.sleep(0.25)
+        return len(text)
     typed = 0
     for line_index, line in enumerate(text.split("\n")):
         if line_index:
@@ -2297,11 +2368,16 @@ def _type_text_impl(text: str, press_enter: bool = False) -> int:
 
 @mcp.tool()
 @_safe
-def type_text(text: str, press_enter: bool = False) -> str:
-    """Type text into the focused control. Handles Unicode, newlines and tabs."""
+def type_text(text: str, press_enter: bool = False, method: str = "auto") -> str:
+    """Type text into the focused control. Handles Unicode, newlines and tabs.
+
+    method: auto (default) types ASCII with synthetic keys and pastes text that
+    contains accented or other non-ASCII characters (the clipboard is restored);
+    keys forces synthetic keys; paste forces Ctrl+V.
+    """
     if not text and not press_enter:
         return "nothing to type"
-    _type_text_impl(text, press_enter)
+    _type_text_impl(text, press_enter, method)
     return f"typed {len(text or '')} character(s)" + (" and pressed Enter" if press_enter else "")
 
 
@@ -2464,7 +2540,7 @@ def list_windows() -> str:
 @mcp.tool()
 @_safe
 def focus_window(title: str) -> str:
-    """Bring the visible window whose title contains `title` to the foreground."""
+    """Bring a visible window to the foreground. `title` is a substring or "hwnd:<id>"."""
     ok, message = _focus_window(title)
     return message
 
@@ -2475,13 +2551,13 @@ WM_CLOSE = 0x0010
 def _close_window(substring: str, wait: float = 1.5) -> tuple[bool, str]:
     if not IS_WINDOWS:
         return False, "window closing is only implemented on Windows"
-    needle = (substring or "").strip().lower()
-    if not needle:
+    needle, hwnd = _parse_window_query(substring)
+    if not needle and hwnd is None:
         return False, "title must not be empty"
-    matches = [w for w in _list_windows() if needle in w["title"].lower()]
+    matches = _match_windows(substring)
     if not matches:
-        return False, f"no visible window title contains {substring!r}"
-    target = _rank_title_matches(matches, needle)[0]
+        return False, f"no visible window matching {substring!r}"
+    target = matches[0] if hwnd is not None else _rank_title_matches(matches, needle)[0]
     u = _user32()
     u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     u.PostMessageW.restype = wintypes.BOOL
@@ -2502,7 +2578,7 @@ def _close_window(substring: str, wait: float = 1.5) -> tuple[bool, str]:
 @mcp.tool()
 @_safe
 def close_window(title: str, wait: float = 1.5) -> str:
-    """Ask the visible window whose title contains `title` to close (same as its X button).
+    """Ask a visible window to close (same as its X button). `title` is a substring or "hwnd:<id>".
 
     Safer than pressing Alt+F4, which always hits whatever window happens to be
     focused - the mistake that closed an unrelated browser window during a test.
@@ -2657,8 +2733,9 @@ def snapshot(
     """One-call look: window + accessible element tree (eN ids) + a screenshot.
 
     This is the preferred first call: it gives you both the deterministic element
-    ids and a visual overview in one round trip. `window` is a title substring;
-    empty means the active window. Set screenshot=False for a text-only refresh.
+    ids and a visual overview in one round trip. `window` is a title substring
+    or "hwnd:<id>"; empty means the active window. Set screenshot=False for a
+    text-only refresh.
     annotate=True draws the eN boxes and labels onto the image (Set-of-Mark).
     """
     result = _build_ui_snapshot(window, max_items)
@@ -2958,6 +3035,8 @@ def explore(window: str = "", max_items: int = 600) -> str:
     friends. Use snapshot when you need pixels, spatial layout, or annotation.
 
     max_items: accessibility-tree cap (100..1200).
+    window: title substring, or "hwnd:<id>" (from explore/list_windows) to keep
+    targeting a window whose title changes while you work.
     """
     max_items = max(100, min(int(max_items), 1200))
 
@@ -4437,12 +4516,12 @@ def highlight_element(target: str, window: str = "", ms: int = 900) -> str:
 def wait_for_window(title: str, timeout: float = 10.0, state: str = "appear") -> str:
     """Wait for a visible window to appear or close.
 
-    state="appear" (default) waits for a title match; state="close" waits until no
-    visible window matches. Returns the window details, or a timeout listing what
-    is visible. Much better than a fixed sleep after launch or a slow dialog.
+    state="appear" (default) waits for a match; state="close" waits until no
+    visible window matches. `title` is a substring or "hwnd:<id>". Returns the
+    window details, or a timeout listing what is visible. Much better than a fixed sleep after launch or a slow dialog.
     """
-    needle = (title or "").strip().lower()
-    if not needle:
+    needle, hwnd = _parse_window_query(title)
+    if not needle and hwnd is None:
         return "title must not be empty"
     state = (state or "appear").strip().lower()
     if state not in {"appear", "close"}:
@@ -4451,8 +4530,13 @@ def wait_for_window(title: str, timeout: float = 10.0, state: str = "appear") ->
     start = time.monotonic()
     seen: dict | None = None
     while True:
-        matches = [w for w in _list_windows() if needle in w["title"].lower()]
-        ranked = _rank_title_matches(matches, needle) if matches else []
+        if hwnd is not None:
+            matches = [w for w in _list_windows() if w["hwnd"] == hwnd]
+        else:
+            matches = [w for w in _list_windows() if needle in w["title"].lower()]
+        ranked = matches if hwnd is not None else (
+            _rank_title_matches(matches, needle) if matches else []
+        )
         elapsed = time.monotonic() - start
         if state == "appear" and ranked:
             window = ranked[0]

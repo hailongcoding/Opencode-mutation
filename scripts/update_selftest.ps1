@@ -38,6 +38,15 @@ if (-not $functionAst) {
     throw "Update-LauncherRepo not found in $launcher"
 }
 Invoke-Expression $functionAst.Extent.Text
+$versionAst = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq "Get-LauncherVersion"
+}, $true)
+if (-not $versionAst) {
+    throw "Get-LauncherVersion not found in $launcher"
+}
+Invoke-Expression $versionAst.Extent.Text
 $warningAst = $ast.Find({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -108,6 +117,24 @@ function Check {
 
 try {
     New-Item -ItemType Directory -Path $base | Out-Null
+
+    # Version display: a checkout with VERSION reports it, and manifests are only
+    # consulted when VERSION is absent.
+    $versionDir = Join-Path $base "version-test"
+    New-Item -ItemType Directory -Path $versionDir | Out-Null
+    Write-TextFile (Join-Path $versionDir "VERSION") "2.3.4`n"
+    $savedRoot = $script:Root
+    $savedBaseline = $script:BaselinePath
+    $savedManifest = $script:ManifestPath
+    $script:Root = $versionDir
+    $script:BaselinePath = $null
+    $script:ManifestPath = $null
+    $reportedVersion = Get-LauncherVersion
+    Check "launcher version reads VERSION" ($reportedVersion -eq "2.3.4") $reportedVersion
+    $script:Root = $savedRoot
+    $script:BaselinePath = $savedBaseline
+    $script:ManifestPath = $savedManifest
+
     Invoke-Git $base @("init", "--bare", "--initial-branch=main", $origin) | Out-Null
     Invoke-Git $base @("clone", $origin, $seed) | Out-Null
     Invoke-Git $seed @("config", "user.email", "selftest@example.invalid") | Out-Null

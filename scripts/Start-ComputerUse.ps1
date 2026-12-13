@@ -206,10 +206,62 @@ if (-not (Test-Path -LiteralPath $script:UpdateLib)) {
 }
 . $script:UpdateLib
 
+# Installed launcher version. A release/ZIP folder trusts its baseline (or the
+# shipped manifest) because VERSION can be edited locally; a git checkout uses
+# VERSION, which is the file the repository actually carries.
+function Get-LauncherVersion {
+    $version = ""
+    $isGit = Test-Path -LiteralPath (Join-Path $script:Root ".git")
+    $manifests = @($script:BaselinePath, $script:ManifestPath)
+    if (-not $isGit) {
+        foreach ($path in $manifests) {
+            if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+                $manifest = Read-UpdateManifest $path
+                if ($manifest -and $manifest.version) {
+                    $version = $manifest.version
+                    break
+                }
+            }
+        }
+    }
+    if (-not $version) {
+        $versionFile = Join-Path $script:Root "VERSION"
+        if (Test-Path -LiteralPath $versionFile -PathType Leaf) {
+            try { $version = (Get-Content -LiteralPath $versionFile -Raw).Trim() } catch { }
+        }
+    }
+    if (-not $version) {
+        foreach ($path in $manifests) {
+            if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+                $manifest = Read-UpdateManifest $path
+                if ($manifest -and $manifest.version) {
+                    $version = $manifest.version
+                    break
+                }
+            }
+        }
+    }
+    return (Format-UpdateVersion $version)
+}
+
+function Get-LauncherChannel {
+    if (Test-Path -LiteralPath (Join-Path $script:Root ".git")) {
+        return "git checkout"
+    }
+    return "release"
+}
+
 function Show-LauncherHeader {
     Write-Host ""
     Write-Host "  OpenCode + computer use (this session only)" -ForegroundColor Cyan
     Write-Host "  ------------------------------------------" -ForegroundColor DarkCyan
+    $version = Get-LauncherVersion
+    $channel = Get-LauncherChannel
+    if ($version) {
+        Write-Host ("  Launcher: v{0} ({1})" -f $version, $channel) -ForegroundColor DarkCyan
+    } else {
+        Write-Host ("  Launcher: version unknown ({0})" -f $channel) -ForegroundColor DarkCyan
+    }
 }
 
 # Last thing shown before OpenCode takes over the console. The countdown gives
@@ -389,7 +441,12 @@ function Update-LauncherRepo {
     }
     if ($remote -eq $before) {
         $result.Status = "current"
-        $result.Message = "Launcher is up to date."
+        $currentVersion = Get-LauncherVersion
+        if ($currentVersion) {
+            $result.Message = "Launcher is up to date (v$currentVersion)."
+        } else {
+            $result.Message = "Launcher is up to date."
+        }
         if ($PassThru) { return $result }
         return
     }
@@ -442,7 +499,9 @@ function Update-LauncherRepo {
     $result.Lines = $allLines.ToArray()
     if ($pullCode -eq 0) {
         $result.Status = "updated"
-        $result.Message = "Updated launcher to $after (server changes apply now; launcher changes next run)."
+        $currentVersion = Get-LauncherVersion
+        $versionNote = if ($currentVersion) { " (v$currentVersion)" } else { "" }
+        $result.Message = "Updated launcher to $after$versionNote (server changes apply now; launcher changes next run)."
     } else {
         $result.Status = "failed"
         $result.Message = "Auto-update failed; continuing with the local version."

@@ -164,6 +164,7 @@ Explore more when the task requires it or the user asks.
 | Open/Save/Select-Folder dialog | `file_dialog` |
 | Scroll a specific pane | `scroll(target=..., window=...)`; `scroll(horizontal=true)` for sideways |
 | Bring a scrolled-away item into view | `scroll_into_view` |
+| Keep targeting a window whose title changes | pass `window="hwnd:<id>"` (from `list_windows`/`explore`) |
 | Drag one control onto another | `drag_element` |
 | Focus, minimize, restore, move, resize, close a window | `focus_window`, `window_action`, `close_window` |
 | Start an application | `launch`, then `wait_for_window` |
@@ -179,8 +180,11 @@ a fresh screenshot immediately before using its coordinates.
 - Never use fixed sleeps when a native wait exists. Use `wait_for_window`,
   `wait_for_element` (appear/close/enabled/disabled), `wait_for_idle`, or
   `wait_for_change`.
-- `type_text` is for short text. For long text, Unicode, or multi-line content,
-  use `clipboard` with `action="paste"`; it is faster and avoids dropped keys.
+- `type_text` types ASCII and automatically pastes text containing accents or
+  other non-ASCII characters, restoring the clipboard afterwards. Use
+  `method="keys"` to force synthetic keys, or `method="paste"` for long text.
+  For multi-line content, prefer `clipboard` with `action="paste"` so the paste
+  is explicit.
 - After typing, read the field back with `read_element`. After a click, check
   the expected state with `get_element_state` or a small `snapshot`. After a
   table edit, re-read the affected rows.
@@ -219,7 +223,27 @@ quietly switch without saying why.
 - **Word:** use `type_text`/clipboard paste for body text, `press_keys` for
   standard shortcuts, and `file_dialog` for Save/Open.
 - **Browsers:** operate the address bar, page, and menus with the native tools.
-  Use `fetch` only to read a URL's content, not to click or fill a page.
+  When a page title keeps changing (Canva, Docs, most SPAs), read the `hwnd`
+  from `list_windows`/`explore` and pass `window="hwnd:1234"` instead of a
+  title. Use `fetch` only to read a URL's content, not to click or fill a page.
+- **Canvas editors (Canva, Figma, web Photoshop):** the design surface is one
+  canvas, so individual objects usually have no accessible name. Treat the
+  canvas as pixels, but keep the surrounding panels in the element tree:
+  - `explore` first. Toolbar and panel buttons, sliders and fields usually do
+    have names, so use `click_element`/`set_element_text` for those instead of
+    pixel guesses.
+  - Take a fresh screenshot of the *same* window immediately before a canvas
+    click. Never reuse coordinates after a zoom, a panel switch, or a selection
+    change; window and monitor screenshots have different coordinate spaces.
+  - Accented text is pasted automatically by `type_text`; verify it landed by
+    reading the field or taking a screenshot. If it went to the wrong element,
+    undo and click the text box again before retrying.
+  - Avoid browser-reserved shortcuts (`Ctrl+D` bookmark, `Ctrl+A` select all)
+    unless you know the page intercepts them. Use the context menu or the app's
+    own toolbar instead.
+  - If the canvas stays unreliable, say so and offer a deterministic route
+    (render locally and upload the image, or use the app's API) rather than
+    gambling on destructive multi-selects.
 - **Ribbons:** Office ribbons often expose buttons by name. Use
   `find_elements` and `click_element`; fall back to keyboard shortcuts when a
   ribbon control is hard to target.

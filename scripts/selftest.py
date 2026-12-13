@@ -687,6 +687,24 @@ async def main() -> int:
                             "missing",
                         )[:100],
                     )
+                    hwnd_match = re.search(r"hwnd=(\d+)", explored)
+                    record(
+                        "explore reports hwnd",
+                        hwnd_match is not None,
+                        hwnd_match.group(0) if hwnd_match else "missing",
+                    )
+                    if hwnd_match:
+                        by_hwnd, _ = await call(
+                            session,
+                            "find_elements",
+                            query="TestField",
+                            window=f"hwnd:{hwnd_match.group(1)}",
+                        )
+                        record(
+                            "window hwnd targeting",
+                            "TestField" in by_hwnd,
+                            by_hwnd.replace("\n", " ")[:100],
+                        )
                     still_zero, _ = await call(
                         session, "scroll", amount=0, target="ExplorePanel",
                         window=uia_title,

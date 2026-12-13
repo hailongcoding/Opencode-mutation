@@ -34,7 +34,7 @@ then act on them by id/name instead of guessing pixels.
 | `highlight_element` | Flash a colored rectangle around an element for a visual check without clicking it |
 | `screenshot` | Capture a monitor, all monitors, a rectangle (`region`), or one window (even if behind another); optional OCR |
 | `click`, `move`, `drag`, `scroll` | Pixel fallback for apps with no useful tree; coordinates come from the last screenshot. `scroll(target=..., window=...)` scrolls a specific pane via `ScrollPattern`, and `scroll(horizontal=true)` goes sideways |
-| `type_text` | Types arbitrary Unicode (emoji, accents, tabs, newlines) |
+| `type_text` | Types arbitrary Unicode (emoji, accents, tabs, newlines); non-ASCII text is pasted so diacritics are never dropped, and the clipboard is restored |
 | `press_keys`, `key_down`, `key_up`, `hold_key`, `mouse_button` | Key combos (`ctrl+c`, `alt+f4`, `enter`, `win`, ...) and modifier/mouse holds for custom sequences, selections and drags |
 | `clipboard` | Get / set / paste clipboard text |
 | `list_windows`, `focus_window`, `close_window`, `window_action`, `screen_info` | Window inventory, monitor layout, focus, targeted close (safer than a blind `alt+f4`; exact/active title matches win), and minimize/maximize/restore/move/resize |
@@ -137,6 +137,11 @@ cd C:\Users\Admin\projects\demo
 ```
 
 ### Startup countdown
+
+The banner starts with the launcher version and channel, for example
+`Launcher: v1.0.1 (git checkout)` or `Launcher: v1.0.1 (release)`. A release or
+ZIP folder reads its installed baseline; a git checkout reads `VERSION`, so a
+dev checkout shows the version it is actually running.
 
 Once the runtime is ready and just before OpenCode starts, the launcher prints a
 short banner explaining what is about to be attached: full desktop control, or
@@ -487,6 +492,8 @@ background process after detach.
 | `read_table` returns no rows | Pass `target=<list/grid element>` explicitly and raise `max_rows`; virtualized rows may need `scroll(target=..., amount=...)` first |
 | `scroll_into_view` cannot find a far row | Scroll the container with `scroll(target=..., amount=...)` until the row is exposed, then call `scroll_into_view`; some apps only materialize visible rows |
 | `explore` finds no below-fold actions | The pane may expose no `ScrollPattern`, or it is canvas/Electron content; some virtualized content only materializes after scrolling. Scroll the pane and call `explore` again, or use `screenshot` + `scroll(x=..., y=...)` |
+| A browser or editor window cannot be found by title | SPA titles (Canva, Google Docs) change while you work. Read `hwnd` from `list_windows`/`explore` and pass `window="hwnd:1234"` to `explore`, `snapshot`, `screenshot`, element tools, `focus_window` and `wait_for_window` |
+| Canva/Figma design objects are missing from the tree | The design surface is one canvas, so objects have no accessible names. Use element tools for panels and toolbars, and pixel clicks from a fresh screenshot for the canvas; re-screenshot after every zoom or selection change |
 | Clicks land slightly off | Screenshots are scaled; always click using coordinates from the most recent `screenshot`, and capture the monitor that holds the target window |
 | `snapshot`/`ui_tree` shows no controls | That app exposes no useful UI Automation tree (some games, some Tk/Electron builds). Use `screenshot` + `click`/`type_text` instead |
 | `snapshot`/`ui_tree` is slow or hangs | One control's accessibility provider is stalling. Retry with a smaller `max_items`, target the exact window, or use `screenshot` for that app |
