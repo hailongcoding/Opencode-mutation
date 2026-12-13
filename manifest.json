@@ -1,8 +1,8 @@
 {
     "manifestVersion":  1,
-    "version":  "1.0.0",
+    "version":  "1.1.0",
     "repo":  "hailongcoding/Opencode-mutation",
-    "generated":  "2026-12-04T14:25:47Z",
+    "generated":  "2026-12-13T07:56:50Z",
     "files":  {
                   ".gitignore":  {
                                      "sha256":  "0ba4611847e6782343e9b87f031ed2d1bb942b321482a66e59617dcd5f45183e",
@@ -13,16 +13,16 @@
                                            "size":  947
                                        },
                   "README.md":  {
-                                    "sha256":  "249a15184b2d7a8015684d33715d1f73a7b50413474761ced15665c495f50ccc",
-                                    "size":  34228
+                                    "sha256":  "041cefcbd3683e215ceecc6aa870fbbd99446faf82874ef8fd874723c16e6f78",
+                                    "size":  35158
                                 },
                   "scripts/computer_use_mcp.py":  {
-                                                      "sha256":  "f273c244ee97834a919e9ad5cac1f81dc40236169d98b6bc467fc77d1b92cb8d",
-                                                      "size":  177308
+                                                      "sha256":  "fd8ef45d78c5d873cb1c6bd3a3c1940c4666a2c0aedd2c7fb7538ea18c28291d",
+                                                      "size":  180658
                                                   },
                   "scripts/computer-use.instructions.md":  {
-                                                               "sha256":  "c6071fc0017025f93efee13940b3a5e0af8b6230306ae166805a4e3494ff6fa7",
-                                                               "size":  13342
+                                                               "sha256":  "c2dac66268c269c6f72b56800b0e6d8d058ae023963158c2decb23e5a3ecda29",
+                                                               "size":  14996
                                                            },
                   "scripts/New-Release.ps1":  {
                                                   "sha256":  "2daa8f03a9a847d8b5bab9ac64a691d179e8d295f8633c5d49947da9e0b547a6",
@@ -37,23 +37,23 @@
                                                   "size":  12941
                                               },
                   "scripts/selftest.py":  {
-                                              "sha256":  "4ff8717d055acc184591360bb4e620a6753b061cb2fc4893b87a85b53d86919c",
-                                              "size":  71916
+                                              "sha256":  "6fb72c8e501117b6188734c1ebdb20cfdba009da6eb7e166d83723a436313778",
+                                              "size":  72734
                                           },
                   "scripts/Start-ComputerUse.ps1":  {
-                                                        "sha256":  "5f011b60beae2181e4fad9c1b8a1ac107d6ef7e2fdd3b878f21902010b82191e",
-                                                        "size":  63918
+                                                        "sha256":  "0743f1925b6d94b3b4c90204ff3c3f8f2f5939caf4d6c9cd1c412993a87a48f7",
+                                                        "size":  66144
                                                     },
                   "scripts/update_lib.ps1":  {
                                                  "sha256":  "3314282581d024163f3d3598bb964b9de8f1fa76d39354ead53c3240b1130661",
                                                  "size":  17179
                                              },
                   "scripts/update_selftest.ps1":  {
-                                                      "sha256":  "cea14bccef62dc11334b9934199c7dcc25c80f4af97a176f504bf88c6ec71dde",
-                                                      "size":  33567
+                                                      "sha256":  "a47d8e1b3ff823ee80b14b6066ebc8434bbbe2d431118e93a4cd5b136d8dd00a",
+                                                      "size":  34626
                                                   },
                   "VERSION":  {
-                                  "sha256":  "59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03",
+                                  "sha256":  "1575e1af4a95f12f70b4ee6a6adce8160953d93ea17dc2611b90883ccc3ad3b8",
                                   "size":  6
                               }
               }
