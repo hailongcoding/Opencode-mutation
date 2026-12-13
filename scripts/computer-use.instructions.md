@@ -238,9 +238,6 @@ quietly switch without saying why.
   - Accented text is pasted automatically by `type_text`; verify it landed by
     reading the field or taking a screenshot. If it went to the wrong element,
     undo and click the text box again before retrying.
-  - Avoid browser-reserved shortcuts (`Ctrl+D` bookmark, `Ctrl+A` select all)
-    unless you know the page intercepts them. Use the context menu or the app's
-    own toolbar instead.
   - If the canvas stays unreliable, say so and offer a deterministic route
     (render locally and upload the image, or use the app's API) rather than
     gambling on destructive multi-selects.
