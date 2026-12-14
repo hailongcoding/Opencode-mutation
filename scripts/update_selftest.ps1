@@ -618,6 +618,14 @@ try {
         $guideText -match 'no\s+"suggested next action"' -and
         $guideText -notmatch 'end back to the start'
     )
+    Check "agent guide covers probe, receipts and canvas limits" (
+        $guideText -match 'probe\(x, y\)' -and
+        $guideText -match 'Receipts: did the action actually happen' -and
+        $guideText -match 'no visible change' -and
+        $guideText -match 'canvas-style surface' -and
+        $guideText -match 'knowledge\(action="append"' -and
+        $guideText -match 'ask whether to'
+    )
     Check "agent guide covers native tools and COM trade-offs" (
         $guideText -match '`computer` tools' -and
         $guideText -match 'win32com' -and

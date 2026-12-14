@@ -19,7 +19,7 @@ then act on them by id/name instead of guessing pixels.
 
 | Tool | What it does |
 | --- | --- |
-| `explore` | **Best first call for an unfamiliar or multi-step window.** Reports each scrollable pane's scrollbar position, viewport size and estimated extent, then lists visible and off-screen controls, inputs, state and readable text. It never scrolls, ranks actions or suggests a step — the model decides. If content is virtualized or missing from the tree, scroll the pane and call `explore` again. The returned `eN` ids work with the element tools |
+| `explore` | **Best first call for an unfamiliar or multi-step window.** Reports each scrollable pane's scrollbar position, viewport size and estimated extent, then lists visible and off-screen controls, inputs, state and readable text. It never scrolls, ranks actions or suggests a step — the model decides. If content is virtualized or missing from the tree, scroll the pane and call `explore` again. The returned `eN` ids work with the element tools. It also shows `knowledge` notes for the app, the app's executable, and a `capability: canvas-style surface` + `weakness:` warning when the document is a painted canvas (Canva, Figma, Photoshop, ...) rather than addressable controls |
 | `snapshot` | **Use when you need pixels or spatial layout.** One call returns the active window, its accessible tree with `eN` ids, and a screenshot. `annotate=true` draws numbered boxes on the image (Set-of-Mark), and controls whose stable automation id differs from their visible label show it as `#AutomationId` |
 | `ui_tree`, `find_elements` | Text-only tree and cheap name/type/automation-id search; results carry the same `eN` ids and bounds |
 | `click_element`, `invoke_element` | Click or invoke a control by id (`e12`), name (`"Save"`) or automation id; `click_element` accepts `modifiers="ctrl+shift"`, and `invoke_element` uses UI Automation without moving the mouse |
@@ -33,7 +33,9 @@ then act on them by id/name instead of guessing pixels.
 | `find_text`, `click_text` | Local OCR text search/click on a window or region, returning boxes; requires Tesseract and is skipped cleanly when absent |
 | `highlight_element` | Flash a colored rectangle around an element for a visual check without clicking it |
 | `screenshot` | Capture a monitor, all monitors, a rectangle (`region`), or one window (even if behind another); optional OCR |
-| `click`, `move`, `drag`, `scroll` | Pixel fallback for apps with no useful tree; coordinates come from the last screenshot. `scroll(target=..., window=...)` scrolls a specific pane via `ScrollPattern`, and `scroll(horizontal=true)` goes sideways |
+| `click`, `move`, `drag`, `scroll` | Pixel fallback for apps with no useful tree; coordinates come from the last screenshot. `scroll(target=..., window=...)` scrolls a specific pane via `ScrollPattern`, and `scroll(horizontal=true)` goes sideways. `click`, `drag`, `type_text` and `press_keys` return a `receipt:` with the visible change, the changed area, window changes, and (for canvas-like clicks) which panel controls appeared/disappeared |
+| `probe` | Hover before committing: reports the cursor shape (hand = clickable, I-beam = editable, resize = movable), the element under the pointer and its supported UIA actions, any tooltip, and the pixels that changed on hover. The only affordance signal in canvas apps |
+| `knowledge` | Durable per-app notes (`list`/`read`/`append`/`clear`) stored in `.runtime/knowledge`; `explore` shows notes matching the window title or process name, so discoveries survive sessions. Read works in read-only mode; writes do not |
 | `type_text` | Types arbitrary Unicode (emoji, accents, tabs, newlines); non-ASCII text is pasted so diacritics are never dropped, and the clipboard is restored |
 | `press_keys`, `key_down`, `key_up`, `hold_key`, `mouse_button` | Key combos (`ctrl+c`, `alt+f4`, `enter`, `win`, ...) and modifier/mouse holds for custom sequences, selections and drags |
 | `clipboard` | Get / set / paste clipboard text |
@@ -96,7 +98,7 @@ The guide is intentionally not “MCP at all costs.” It says to use the native
 tools when they are the best route, and normal tools when they are better.
 
 This is guidance, not enforcement: the MCP server still owns the hard limits
-(44 tools, read-only mode, launcher lease, audit log). To check that the guide
+(46 tools, read-only mode, launcher lease, audit log). To check that the guide
 and MCP entry are injected without launching OpenCode:
 
 ```powershell
@@ -318,7 +320,7 @@ switches:
 | Switch | Effect |
 | --- | --- |
 | `-Reinstall` | Wipe and rebuild `.runtime\venv` |
-| `-SelfTest` | Check the whole native surface without launching OpenCode: 44 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, scrollbar-aware `explore` mapping on a scrollable WinForms harness (no localized system dialogs), element actions, tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
+| `-SelfTest` | Check the whole native surface without launching OpenCode: 46 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, scrollbar-aware `explore` mapping on a scrollable WinForms harness (no localized system dialogs), affordance `probe`, action receipts (visible change, canvas panel delta, no-op warning), canvas-style detection, per-app knowledge, element actions, tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
 | `-NoUpdate` | Skip the GitHub auto-update check for this run |
 | `-PrintConfig` | Print the session-only OpenCode config as JSON and exit; the token is redacted, so you can verify the MCP entry and injected agent guide |
 | `-PrepareVendor` | Copy portable OpenCode + uv into `vendor\` (toolchain only; Python and packages are still downloaded on first run) |
@@ -493,12 +495,13 @@ background process after detach.
 | `scroll_into_view` cannot find a far row | Scroll the container with `scroll(target=..., amount=...)` until the row is exposed, then call `scroll_into_view`; some apps only materialize visible rows |
 | `explore` finds no below-fold actions | The pane may expose no `ScrollPattern`, or it is canvas/Electron content; some virtualized content only materializes after scrolling. Scroll the pane and call `explore` again, or use `screenshot` + `scroll(x=..., y=...)` |
 | A browser or editor window cannot be found by title | SPA titles (Canva, Google Docs) change while you work. Read `hwnd` from `list_windows`/`explore` and pass `window="hwnd:1234"` to `explore`, `snapshot`, `screenshot`, element tools, `focus_window` and `wait_for_window` |
-| Canva/Figma design objects are missing from the tree | The design surface is one canvas, so objects have no accessible names. Use element tools for panels and toolbars, and pixel clicks from a fresh screenshot for the canvas; re-screenshot after every zoom or selection change |
+| Canva/Figma design objects are missing from the tree | The design surface is one canvas, so objects have no accessible names. `explore` reports `capability: canvas-style surface` with a `weakness:` line and a reason; tell the user, name the reason, and ask whether to continue anyway or use an export/API/manual route. Use `probe(x, y)` for ambiguous spots, element tools for panels and toolbars, and pixel clicks from a fresh screenshot for the canvas; a receipt saying "no visible change" means the click missed. Re-screenshot after every zoom or selection change |
 | Clicks land slightly off | Screenshots are scaled; always click using coordinates from the most recent `screenshot`, and capture the monitor that holds the target window |
 | `snapshot`/`ui_tree` shows no controls | That app exposes no useful UI Automation tree (some games, some Tk/Electron builds). Use `screenshot` + `click`/`type_text` instead |
 | `snapshot`/`ui_tree` is slow or hangs | One control's accessibility provider is stalling. Retry with a smaller `max_items`, target the exact window, or use `screenshot` for that app |
 | `unknown element id` or an action hits the wrong control | Ids belong to the latest `explore`/`snapshot`/`ui_tree`/`find_elements`. Take a fresh one after the UI changes (or use `click_element` with a name) |
 | `click_element` does nothing on a button | Try `invoke_element` (UI Automation pattern) or focus the window first; some custom-drawn controls are not clickable targets |
+| A pixel action's receipt says "no visible change" | The click missed, the control is inert, or the app runs elevated. Confirm the window is still where the screenshot said (`list_windows`), use `probe` to see what is actually under the point, and take a fresh screenshot before retrying once. Three no-change receipts mean stop and ask |
 | `type_text` returns "typed ..." but nothing appears | The focused control is not a text field, or the target app runs **elevated** (Windows blocks input from a normal process to an admin window). Click the field first; run the launcher elevated if you really need it |
 | `focus_window` says Windows kept another window in front | Retries and the AttachThreadInput workaround are already applied; if it still fails, click the window once by hand. Windows also forbids a background app from stealing focus from a foreground one |
 | Clipboard says "another app is holding it" | A clipboard manager is mid-write; the tool retries, then falls back to PowerShell. Try again |
@@ -517,7 +520,7 @@ manifest.json                 <- shipped SHA-256 fingerprints used by ZIP update
 scripts\Start-ComputerUse.ps1 <- bootstrap: auto-update, portable tools, runtime, token, launch
 scripts\update_lib.ps1        <- hashing, manifest, diff and apply helpers
 scripts\New-Release.ps1       <- maintainer release builder (zip + SHA256SUMS)
-scripts\computer_use_mcp.py   <- the computer-use MCP server (44 tools)
+scripts\computer_use_mcp.py   <- the computer-use MCP server (46 tools)
 scripts\computer-use.instructions.md <- agent guide injected into every session
 scripts\selftest.py           <- -SelfTest implementation
 scripts\scratch_editor.py     <- throwaway Tk window the self-test types into

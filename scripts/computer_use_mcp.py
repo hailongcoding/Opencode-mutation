@@ -31,6 +31,7 @@ from datetime import datetime
 SESSION_ENV = "COMPUTER_USE_SESSION_TOKEN"
 PARENT_ENV = "COMPUTER_USE_PARENT_PID"
 READ_ONLY_ENV = "COMPUTER_USE_READ_ONLY"
+KNOWLEDGE_ENV = "COMPUTER_USE_KNOWLEDGE_DIR"
 
 if not os.environ.get(SESSION_ENV):
     sys.stderr.write(
@@ -134,6 +135,7 @@ _READ_ONLY_TOOLS = frozenset(
         "wait_for_element", "wait", "clipboard", "runtime_status",
         "get_element_state", "read_table", "find_text", "wait_for_idle",
         "wait_for_change", "highlight_element", "release_all", "pause",
+        "knowledge",
     }
 )
 
@@ -1784,6 +1786,398 @@ def _process_id(hwnd: int) -> int:
     return int(pid.value)
 
 
+def _process_exe(hwnd: int) -> str:
+    """Executable name for a window's process (e.g. firefox.exe), or ''."""
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    pid = _process_id(hwnd)
+    if not pid:
+        return ""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(
+            handle, 0, buffer, ctypes.byref(size)
+        ):
+            return ""
+        return os.path.basename(buffer.value)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+# --------------------------------------------------------------------------
+# Affordance probe: cursor shape, element under the pointer, hover feedback
+# --------------------------------------------------------------------------
+
+class _CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", ctypes.c_void_p),
+        ("ptScreenPos", wintypes.POINT),
+    ]
+
+
+# Standard Windows cursor resources and what they mean for an affordance.
+_CURSOR_RESOURCES = [
+    ("arrow", 32512),
+    ("text (I-beam)", 32513),
+    ("busy", 32514),
+    ("crosshair (draw/select)", 32515),
+    ("up arrow (select)", 32516),
+    ("diagonal resize", 32642),
+    ("diagonal resize", 32643),
+    ("horizontal resize", 32644),
+    ("vertical resize", 32645),
+    ("move/drag", 32646),
+    ("not allowed", 32648),
+    ("hand (clickable)", 32649),
+    ("busy", 32650),
+    ("help", 32651),
+    ("pin", 32671),
+    ("person", 32672),
+]
+
+
+def _cursor_shape() -> str:
+    """Name the current mouse cursor, using the standard Windows resources."""
+    if not IS_WINDOWS:
+        return "unknown (not Windows)"
+    u = _user32()
+    u.GetCursorInfo.argtypes = [ctypes.POINTER(_CURSORINFO)]
+    u.GetCursorInfo.restype = wintypes.BOOL
+    info = _CURSORINFO()
+    info.cbSize = ctypes.sizeof(_CURSORINFO)
+    if not u.GetCursorInfo(ctypes.byref(info)):
+        return "unknown"
+    if not info.hCursor:
+        return "hidden"
+    handle = int(info.hCursor)
+    u.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    u.LoadCursorW.restype = ctypes.c_void_p
+    seen = set()
+    for name, resource in _CURSOR_RESOURCES:
+        if resource in seen:
+            continue
+        seen.add(resource)
+        try:
+            standard = u.LoadCursorW(None, ctypes.c_void_p(resource))
+        except Exception:
+            continue
+        if standard and int(standard) == handle:
+            return name
+    return "custom (app-drawn)"
+
+
+def _tooltip_text() -> str:
+    """Text of a visible native tooltip window, if one is showing."""
+    if not IS_WINDOWS:
+        return ""
+    u = _user32()
+    found: list[str] = []
+    PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def callback(hwnd, _lparam):
+        try:
+            if not u.IsWindowVisible(hwnd):
+                return True
+            name = ctypes.create_unicode_buffer(128)
+            u.GetClassNameW(hwnd, name, 128)
+            if name.value != "tooltips_class32":
+                return True
+            length = u.GetWindowTextLengthW(hwnd)
+            if length:
+                text = ctypes.create_unicode_buffer(length + 1)
+                u.GetWindowTextW(hwnd, text, length + 1)
+                if text.value.strip():
+                    found.append(text.value.strip())
+        except Exception:
+            pass
+        return True
+
+    try:
+        u.EnumWindows(PROC(callback), 0)
+    except Exception:
+        return ""
+    return found[0][:300] if found else ""
+
+
+def _element_at(x: int, y: int) -> dict | None:
+    """UIA element under a screen point, with its actionable capabilities."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        control = _uia_desktop().from_point(int(x), int(y))
+    except Exception:
+        return None
+    if control is None:
+        return None
+    try:
+        info = control.element_info
+        return {
+            "control": control,
+            "type": info.control_type or "",
+            "name": (control.window_text() or info.name or "").strip(),
+            "automation_id": _automation_id(control),
+            "rect": _element_rect(control),
+            "enabled": _probe(control, "is_enabled"),
+            "capabilities": _element_capabilities(control),
+        }
+    except Exception:
+        return None
+
+
+def _element_capabilities(control) -> list[str]:
+    """UIA patterns the element supports, i.e. what can be done with it."""
+    found: list[str] = []
+    for attribute, label in (
+        ("iface_invoke", "invoke"),
+        ("iface_toggle", "toggle"),
+        ("iface_selection_item", "select"),
+        ("iface_value", "value"),
+        ("iface_scroll", "scroll"),
+        ("iface_expand_collapse", "expand/collapse"),
+    ):
+        try:
+            if getattr(control, attribute, None) is not None:
+                found.append(label)
+        except Exception:
+            continue
+    return found
+
+
+def _format_element_at(element: dict | None) -> str:
+    if not element:
+        return "no accessible control under the cursor"
+    kind = element["type"] or "element"
+    label = element["name"]
+    head = f"{kind} {label!r}" if label else f"{kind} (unnamed)"
+    if element["automation_id"]:
+        head += f" #{element['automation_id']}"
+    if element["enabled"] is False:
+        head += " (disabled)"
+    if element["capabilities"]:
+        head += " supports: " + ", ".join(element["capabilities"])
+    return head
+
+
+def _cursor_hint(shape: str, element: dict | None) -> str:
+    """One-line interpretation of the cursor as an affordance."""
+    if "hand" in shape:
+        return "clickable (hand cursor)"
+    if "text" in shape or "I-beam" in shape:
+        return "editable text (text cursor)"
+    if "resize" in shape or "move/drag" in shape:
+        return "movable/resizable (resize cursor)"
+    if "crosshair" in shape:
+        return "draw or region-select surface"
+    if "not allowed" in shape:
+        return "the app refuses this drop/target"
+    if element and element["type"] in _ACTION_TYPES:
+        return f"clickable ({element['type']} role)"
+    if element and element["type"] in _INPUT_TYPES:
+        return f"editable ({element['type']} role)"
+    if not element:
+        return "no accessible element; treat this as pixels (canvas/icon/graphic)"
+    return "no strong affordance; inspect the element or hover feedback"
+
+
+# --------------------------------------------------------------------------
+# Action receipts: did the action visibly do anything?
+# --------------------------------------------------------------------------
+
+_RECEIPT_WIDTH = 480
+_RECEIPT_MIN_CHANGED = 20
+_NO_CHANGE_STREAK = 0
+_NO_CHANGE_WARN = 3
+
+
+def _receipt_frame() -> dict | None:
+    """Cheap before/after frame of the foreground window (screen pixels)."""
+    if not IS_WINDOWS:
+        return None
+    hwnd = int(_user32().GetForegroundWindow() or 0)
+    if hwnd:
+        rect = _window_rect(hwnd)
+        title = _active_window_title()
+    else:
+        rect = tuple(_monitors()[0]["bounds"])
+        title = ""
+    if rect[2] <= 0 or rect[3] <= 0:
+        return None
+    vx, vy, vw, vh = _monitor_info()["virtual"]
+    left = max(rect[0], vx)
+    top = max(rect[1], vy)
+    right = min(rect[0] + rect[2], vx + vw)
+    bottom = min(rect[1] + rect[3], vy + vh)
+    if right <= left or bottom <= top:
+        return None
+    try:
+        shot = _grab((left, top, right - left, bottom - top)).convert("RGB")
+    except Exception:
+        return None
+    if shot.size[0] > _RECEIPT_WIDTH:
+        height = max(1, int(round(shot.size[1] * _RECEIPT_WIDTH / shot.size[0])))
+        shot = shot.resize((_RECEIPT_WIDTH, height), PILImage.LANCZOS)
+    windows: dict[int, str] = {}
+    try:
+        windows = {w["hwnd"]: w["title"] for w in _list_windows()}
+    except Exception:
+        pass
+    return {
+        "image": shot,
+        "rect": (left, top, right - left, bottom - top),
+        "title": title,
+        "hwnd": hwnd,
+        "windows": windows,
+    }
+
+
+def _receipt_start(include_tree: bool = False) -> dict | None:
+    """Capture the pre-action state; reuse a fresh explore tree when present."""
+    frame = _receipt_frame()
+    if frame is None:
+        return None
+    tree = None
+    if include_tree:
+        cache = _UI_CACHE
+        age = time.monotonic() - float(cache.get("at") or 0)
+        if cache.get("items") and cache.get("hwnd") == frame["hwnd"] and age <= 30:
+            tree = _tree_signature(cache["items"])
+    return {"frame": frame, "tree": tree}
+
+
+def _tree_signature(items: dict) -> dict[str, int]:
+    """Named controls by type+label, for a before/after panel delta."""
+    signature: dict[str, int] = {}
+    for item in items.values():
+        label = _clean_label(item.get("name", "")) or str(
+            item.get("automation_id", "")
+        )
+        if not label:
+            continue
+        key = f"{item.get('type', '')}|{label}"
+        signature[key] = signature.get(key, 0) + 1
+    return signature
+
+
+def _diff_frames(before, after) -> tuple[int, int, tuple | None]:
+    from PIL import ImageChops
+
+    if before.size != after.size:
+        after = after.resize(before.size, PILImage.LANCZOS)
+    diff = ImageChops.difference(before, after).convert("L")
+    mask = diff.point(lambda value: 255 if value > 12 else 0)
+    changed = mask.histogram()[255]
+    total = before.size[0] * before.size[1]
+    return changed, total, mask.getbbox()
+
+
+def _receipt_finish(start: dict | None, include_tree: bool = False) -> str:
+    """Compare the current screen with the pre-action frame and describe it."""
+    global _NO_CHANGE_STREAK
+    if not start:
+        return ""
+    before = start["frame"]
+    after = _receipt_frame()
+    if after is None:
+        return ""
+    parts: list[str] = []
+    changed_px = 0
+    changed_pct = 0.0
+    new_windows = [
+        title
+        for hwnd, title in after["windows"].items()
+        if hwnd not in before["windows"] and title.strip()
+    ]
+    if after["hwnd"] != before["hwnd"]:
+        parts.append(f"active window changed to {after['title']!r}")
+    if new_windows:
+        parts.append("new window: " + ", ".join(repr(t) for t in new_windows[:2]))
+    same_window = after["hwnd"] == before["hwnd"]
+    same_rect = before["rect"] == after["rect"]
+    if same_window and same_rect:
+        changed_px, total, box = _diff_frames(before["image"], after["image"])
+        changed_pct = changed_px * 100.0 / max(1, total)
+        if changed_px >= _RECEIPT_MIN_CHANGED:
+            where = ""
+            if box:
+                sx = before["rect"][2] / max(1, before["image"].size[0])
+                sy = before["rect"][3] / max(1, before["image"].size[1])
+                where = (
+                    f" at screen ({before['rect'][0] + int(box[0] * sx)},"
+                    f"{before['rect'][1] + int(box[1] * sy)},"
+                    f"{int((box[2] - box[0]) * sx)},{int((box[3] - box[1]) * sy)})"
+                )
+            parts.insert(0, f"changed {changed_pct:.2f}% ({changed_px} px){where}")
+        else:
+            parts.insert(0, f"no visible change ({changed_px} px of {total})")
+    elif after["hwnd"] == before["hwnd"] and not same_rect:
+        parts.insert(0, "the window moved or resized during the action")
+
+    if include_tree and start.get("tree") is not None and same_window:
+        target = f"hwnd:{before['hwnd']}"
+        delta = _build_ui_snapshot(target, 250)
+        if "error" not in delta:
+            after_tree = _tree_signature(delta["items"])
+            added = [
+                key.split("|", 1)[1]
+                for key, count in after_tree.items()
+                if count > start["tree"].get(key, 0)
+            ]
+            removed = [
+                key.split("|", 1)[1]
+                for key, count in start["tree"].items()
+                if count > after_tree.get(key, 0)
+            ]
+            if added or removed:
+                bits = []
+                if added:
+                    bits.append("new: " + ", ".join(added[:5]))
+                if removed:
+                    bits.append("gone: " + ", ".join(removed[:5]))
+                parts.append("panel/controls " + "; ".join(bits))
+            else:
+                parts.append("no panel/control change detected")
+
+    if parts and (
+        changed_px >= _RECEIPT_MIN_CHANGED
+        or new_windows
+        or after["hwnd"] != before["hwnd"]
+    ):
+        _NO_CHANGE_STREAK = 0
+    elif same_window and same_rect:
+        _NO_CHANGE_STREAK += 1
+    if _NO_CHANGE_STREAK >= _NO_CHANGE_WARN:
+        parts.append(
+            f"WARNING: {_NO_CHANGE_STREAK} verified actions changed nothing. "
+            "Stop and tell the user this may be beyond reliable control here; "
+            "ask whether to continue anyway."
+        )
+    return "receipt: " + "; ".join(parts) if parts else ""
+
+
+def _is_canvas_click(sx: int, sy: int) -> bool:
+    """Whether a pixel click lands on something without a direct UIA action."""
+    element = _element_at(sx, sy)
+    if element is None:
+        return True
+    return element["type"] not in (_ACTION_TYPES | _INPUT_TYPES | {"Hyperlink", "SplitButton"})
+
+
 def _popup_wrappers(main_hwnd: int):
     """Top-level popup windows owned by the same process (menus, combo drops)."""
     main_pid = _process_id(main_hwnd)
@@ -1832,6 +2226,187 @@ def _window_elevated(hwnd: int) -> bool | None:
         if token:
             kernel32.CloseHandle(token)
         kernel32.CloseHandle(handle)
+
+
+# --------------------------------------------------------------------------
+# Durable per-app knowledge (what a session learned about an app)
+# --------------------------------------------------------------------------
+
+_KNOWLEDGE_MAX_NOTES = 200
+_KNOWLEDGE_MAX_TEXT = 500
+
+
+def _knowledge_dir() -> str:
+    override = os.environ.get(KNOWLEDGE_ENV, "").strip()
+    return override or os.path.join(ROOT, ".runtime", "knowledge")
+
+
+def _knowledge_slug(value: str) -> str:
+    """Safe file stem for an app name ('' when nothing usable remains)."""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", (value or "").strip().lower())
+    return slug.strip("-._")[:40]
+
+
+def _knowledge_path(slug: str) -> str | None:
+    if not slug:
+        return None
+    base = os.path.abspath(_knowledge_dir())
+    path = os.path.abspath(os.path.join(base, slug + ".json"))
+    try:
+        if os.path.commonpath([base, path]) != base:
+            return None
+    except ValueError:
+        return None
+    return path
+
+
+def _knowledge_load(slug: str) -> dict | None:
+    path = _knowledge_path(slug)
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    notes = []
+    for item in data.get("notes") or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text", "")).strip()
+        if text:
+            notes.append({"at": str(item.get("at", "")), "text": text[:500]})
+    return {
+        "app": slug,
+        "notes": notes[-_KNOWLEDGE_MAX_NOTES:],
+        "updated": str(data.get("updated", "")),
+    }
+
+
+def _knowledge_save(slug: str, notes: list[dict]) -> str:
+    path = _knowledge_path(slug)
+    if not path:
+        raise ValueError("app name must contain letters/digits")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {
+        "app": slug,
+        "notes": notes[-_KNOWLEDGE_MAX_NOTES:],
+        "updated": datetime.now().isoformat(timespec="seconds"),
+    }
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    os.replace(temporary, path)
+    return path
+
+
+def _knowledge_keys() -> list[str]:
+    base = _knowledge_dir()
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+    keys = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        slug = name[:-5]
+        if _knowledge_slug(slug) == slug:
+            keys.append(slug)
+    return sorted(keys)
+
+
+def _knowledge_matches(window_title: str, hwnd: int) -> list[dict]:
+    """Notes whose app slug appears in the window title or process name."""
+    title = (window_title or "").casefold()
+    exe = _process_exe(hwnd).casefold()
+    stem = os.path.splitext(exe)[0]
+    found: list[dict] = []
+    for slug in _knowledge_keys():
+        if slug == "global" or slug in title or (stem and slug == stem) or (
+            exe and slug in exe
+        ):
+            data = _knowledge_load(slug)
+            if data and data["notes"]:
+                found.append(data)
+        if len(found) >= 3:
+            break
+    return found
+
+
+def _app_key_for_window(query: str = "") -> str:
+    info = _pick_window(query) if query.strip() else _pick_window("")
+    if not info:
+        return ""
+    exe = _process_exe(info["hwnd"])
+    return _knowledge_slug(os.path.splitext(exe)[0])
+
+
+# --------------------------------------------------------------------------
+# Canvas/design-surface detection and the corresponding capability warning
+# --------------------------------------------------------------------------
+
+# Titles/processes whose document is painted rather than exposed as controls.
+_CANVAS_HINTS = (
+    "canva", "figma", "figjam", "photopea", "excalidraw", "tldraw", "miro",
+    "lucidchart", "lucid.app", "whimsical", "invision", "sketch", "affinity",
+    "photoshop", "illustrator", "indesign", "gimp", "krita", "inkscape",
+    "blender", "davinci resolve", "premiere pro", "after effects",
+)
+
+_CANVAS_WEAKNESS = (
+    "design objects are painted pixels here, not named controls. You can click "
+    "and drag coordinates, but you cannot reliably read, select, move or restyle "
+    "a specific object; text may need OCR and every change is slow and error-prone. "
+    "Tell the user this once, name the reason, and ask whether to continue anyway "
+    "or use a deterministic route (export, the app's API/plugin, or a manual edit). "
+    "If three verified actions change nothing, stop and ask again instead of grinding."
+)
+
+
+def _detect_design_surface(final: dict) -> dict | None:
+    """Identify a canvas-style document by app name or one huge unnamed surface."""
+    title = str(final.get("window", "")).casefold()
+    exe = _process_exe(final.get("hwnd", 0)).casefold()
+    hint = next(
+        (name for name in _CANVAS_HINTS if name in title or name in exe), ""
+    )
+    area = max(1, final["rect"][2] * final["rect"][3])
+    surface = ""
+    for item in final["items"].values():
+        if item["type"] not in {"Pane", "Document", "Custom", "Image", "Group"}:
+            continue
+        width, height = item["rect"][2], item["rect"][3]
+        if width * height < area * 0.30:
+            continue
+        if item["name"] or item["automation_id"]:
+            continue
+        try:
+            children = item["control"].children()
+        except Exception:
+            children = []
+        named = 0
+        for child in list(children)[:40]:
+            try:
+                label = child.window_text() or child.element_info.name or ""
+            except Exception:
+                label = ""
+            if str(label).strip():
+                named += 1
+        if named == 0:
+            surface = (
+                f"{int(round(width * height * 100 / area))}% of the window is one "
+                "unnamed drawing surface with no accessible children"
+            )
+            break
+    if not hint and not surface:
+        return None
+    reason = f"known design app: {hint}" if hint else surface
+    if hint and surface:
+        reason += f"; {surface}"
+    return {"reason": reason, "weakness": _CANVAS_WEAKNESS}
 
 
 def _health() -> dict:
@@ -1990,13 +2565,28 @@ destination, window)`; it uses live element centers and always releases the mous
 
 If an app exposes no useful tree, fall back to the screenshot: coordinates you pass
 to click/drag/scroll are in the last screenshot's image space (possibly downscaled)
-and are mapped back to the right monitor or window automatically. Canvas editors
-(Canva, Figma) usually expose panels and toolbars but not the design objects:
-re-screenshot after a zoom or selection change, and use element actions for panels.
+and are mapped back to the right monitor or window automatically. When it is unclear
+whether something is clickable, editable, draggable or hoverable, call
+`probe(x, y)` first: it hovers, then reports the cursor shape, the element under
+the pointer and its supported actions, any tooltip, and hover pixel changes.
 `scroll(target=..., window=...)` places the wheel over a specific pane or list.
 Window titles change while you work; read `hwnd` from `explore`/`list_windows` and
 pass `window="hwnd:1234"` to keep targeting the same window. `type_text` pastes
 non-ASCII text automatically (and restores the clipboard).
+
+Receipts: `click`, `drag`, `type_text` and `press_keys` end with a `receipt:`
+line saying how much visibly changed, where, and whether a window or panel
+changed. A receipt with "no visible change" means the action did not work: stop,
+re-observe, and do not repeat the same click. Three no-change receipts in a row
+produce a WARNING; then tell the user and ask before continuing.
+
+Canvas and design apps: `explore` reports `capability: canvas-style surface` and a
+`weakness:` line when the document is painted rather than exposed as controls
+(Canva, Figma, Photoshop, etc.). Design objects there cannot be addressed by name;
+pixel editing is slow and error-prone. Say this to the user once, explain the
+reason, and ask whether to continue anyway or use an export/API/manual route.
+`knowledge(action="append", app="canva", note="...")` records durable app facts
+that `explore` shows automatically in later sessions; read it with action="read".
 
 Waits: `wait_for_window` and `wait_for_element` accept `state="appear" | "close"`
 (and elements also `enabled` / `disabled`); `wait_for_idle` waits for the window
@@ -2171,12 +2761,18 @@ def click(
     button: str = "left",
     clicks: int = 1,
     modifiers: str = "",
+    verify: bool = True,
 ) -> str:
     """Click at (x, y) in the last screenshot's pixel space.
 
     button: left|right|middle. clicks=2 double-clicks or opens an item (there is
     no separate double_click tool). modifiers: optional ctrl, shift, alt or win,
     for example "ctrl+shift" for multi-select or range selection.
+
+    verify=True (default) returns a receipt: how much of the window changed
+    after the click, and for canvas-like clicks which panel controls appeared or
+    disappeared (the selection readout). A receipt that says "no visible change"
+    is the signal to stop and reconsider instead of clicking again.
     """
     button = button if button in {"left", "right", "middle"} else "left"
     clicks = max(1, min(int(clicks), 3))
@@ -2184,6 +2780,10 @@ def click(
     if error:
         return f"failed: {error}"
     sx, sy = _to_screen(x, y)
+    pyautogui.moveTo(sx, sy, duration=0.08)
+    time.sleep(0.05)
+    canvas = _is_canvas_click(sx, sy) if verify else False
+    start = _receipt_start(include_tree=canvas) if verify else None
     try:
         for key in mods:
             pyautogui.keyDown(key)
@@ -2191,12 +2791,14 @@ def click(
         pyautogui.click(sx, sy, clicks=clicks, interval=0.08 if clicks > 1 else 0.0, button=button)
     finally:
         _release_keys(mods)
-    time.sleep(0.2)
+    time.sleep(0.25)
     prefix = f"{'+'.join(mods)}+" if mods else ""
-    return (
+    message = (
         f"{prefix}{button} click x{clicks} at image ({x},{y}) -> screen ({sx},{sy}). "
         f"Active: {_active_window_title()!r}"
     )
+    receipt = _receipt_finish(start, canvas) if verify else ""
+    return message + ("\n" + receipt if receipt else "")
 
 
 @mcp.tool()
@@ -2210,12 +2812,92 @@ def move(x: int, y: int, duration: float = 0.2) -> str:
 
 @mcp.tool()
 @_safe
-def drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5, button: str = "left") -> str:
-    """Press at (x1,y1), drag to (x2,y2), release. All in screenshot pixel space."""
+def probe(x: int, y: int, settle: float = 0.25) -> str:
+    """Hover before committing: report cursor, element, tooltip and hover feedback.
+
+    This is the affordance check a human does without thinking. It moves the
+    pointer to (x, y), waits briefly, and reports the cursor shape (hand =
+    clickable, I-beam = editable, resize = movable), the accessibility element
+    under the cursor and what actions it supports, any native tooltip, and the
+    pixels that changed on hover. Use it when it is not obvious whether
+    something is clickable, draggable or editable, especially in canvas apps.
+
+    settle: seconds to wait for hover effects (0.05..1.0).
+    """
+    try:
+        sx, sy = _to_screen(x, y)
+    except ValueError as exc:
+        return f"failed: {exc}"
+    settle = max(0.05, min(float(settle), 1.0))
+    vx, vy, vw, vh = _monitor_info()["virtual"]
+    if not (vx <= sx < vx + vw and vy <= sy < vy + vh):
+        return f"failed: screen ({sx},{sy}) is outside every monitor"
+    left = max(vx, sx - 170)
+    top = max(vy, sy - 100)
+    right = min(vx + vw, sx + 170)
+    bottom = min(vy + vh, sy + 100)
+    before = None
+    try:
+        before = _grab((left, top, right - left, bottom - top)).convert("RGB")
+    except Exception:
+        before = None
+    pyautogui.moveTo(sx, sy, duration=0.12)
+    time.sleep(settle)
+    cursor = _cursor_shape()
+    element = _element_at(sx, sy)
+    tooltip = _tooltip_text()
+    lines = [
+        f"probe image ({x},{y}) -> screen ({sx},{sy})",
+        f"cursor: {cursor}",
+        f"element: {_format_element_at(element)}",
+    ]
+    if tooltip:
+        lines.append(f"tooltip: {tooltip!r}")
+    if before is not None:
+        try:
+            after = _grab((left, top, right - left, bottom - top)).convert("RGB")
+            changed, total, box = _diff_frames(before, after)
+            if changed >= 8:
+                where = ""
+                if box:
+                    where = (
+                        f" around screen ({left + box[0]},{top + box[1]},"
+                        f"{box[2] - box[0]},{box[3] - box[1]})"
+                    )
+                lines.append(
+                    f"hover: pixels changed {changed * 100.0 / max(1, total):.2f}% "
+                    f"({changed} px){where}"
+                )
+            else:
+                lines.append("hover: no visible change")
+        except Exception:
+            lines.append("hover: comparison unavailable")
+    lines.append(f"hint: {_cursor_hint(cursor, element)}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+@_safe
+def drag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    duration: float = 0.5,
+    button: str = "left",
+    verify: bool = True,
+) -> str:
+    """Press at (x1,y1), drag to (x2,y2), release. All in screenshot pixel space.
+
+    verify=True (default) appends a receipt showing how much visibly changed,
+    so a drag that moved nothing (or moved the wrong object) is obvious.
+    """
     s1 = _to_screen(x1, y1)
     s2 = _to_screen(x2, y2)
     button = button if button in {"left", "right", "middle"} else "left"
     pyautogui.moveTo(*s1, duration=0.15)
+    time.sleep(0.05)
+    start = _receipt_start() if verify else None
     _HELD_MOUSE.add(button)
     try:
         pyautogui.mouseDown(button=button)
@@ -2227,8 +2909,10 @@ def drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5, button: str 
             pyautogui.mouseUp(button=button)
         finally:
             _HELD_MOUSE.discard(button)
-    time.sleep(0.2)
-    return f"dragged {s1} -> {s2}"
+    time.sleep(0.25)
+    message = f"dragged {s1} -> {s2}"
+    receipt = _receipt_finish(start) if verify else ""
+    return message + ("\n" + receipt if receipt else "")
 
 
 @mcp.tool()
@@ -2368,31 +3052,41 @@ def _type_text_impl(text: str, press_enter: bool = False, method: str = "keys") 
 
 @mcp.tool()
 @_safe
-def type_text(text: str, press_enter: bool = False, method: str = "auto") -> str:
+def type_text(
+    text: str, press_enter: bool = False, method: str = "auto", verify: bool = True
+) -> str:
     """Type text into the focused control. Handles Unicode, newlines and tabs.
 
     method: auto (default) types ASCII with synthetic keys and pastes text that
     contains accented or other non-ASCII characters (the clipboard is restored);
     keys forces synthetic keys; paste forces Ctrl+V.
+    verify=True (default) appends a receipt showing whether the screen changed.
     """
     if not text and not press_enter:
         return "nothing to type"
+    start = _receipt_start() if verify else None
     _type_text_impl(text, press_enter, method)
-    return f"typed {len(text or '')} character(s)" + (" and pressed Enter" if press_enter else "")
+    message = f"typed {len(text or '')} character(s)" + (
+        " and pressed Enter" if press_enter else ""
+    )
+    receipt = _receipt_finish(start) if verify else ""
+    return message + ("\n" + receipt if receipt else "")
 
 
 @mcp.tool()
 @_safe
-def press_keys(keys: str) -> str:
+def press_keys(keys: str, verify: bool = True) -> str:
     """Press a key or combination, e.g. "enter", "tab", "esc", "ctrl+c", "alt+f4", "win".
 
     Combinations are held with a short settle delay and released in reverse order,
     which is more reliable than a single synthesized hotkey for apps that inspect
     modifier state (and it cannot leave a modifier stuck if a name is invalid).
+    verify=True (default) appends a receipt showing whether the screen changed.
     """
     parts = _parse_keys(keys)
     if not parts:
         return "no keys given"
+    start = _receipt_start() if verify else None
     try:
         if len(parts) == 1:
             pyautogui.press(parts[0])
@@ -2407,7 +3101,9 @@ def press_keys(keys: str) -> str:
         _release_keys(parts)
         raise
     time.sleep(0.25)
-    return f"pressed {'+'.join(parts)}"
+    message = f"pressed {'+'.join(parts)}"
+    receipt = _receipt_finish(start) if verify else ""
+    return message + ("\n" + receipt if receipt else "")
 
 
 @mcp.tool()
@@ -2519,6 +3215,78 @@ def clipboard(action: str = "get", text: str = "") -> str:
             return f"clipboard set ({len(text)} chars) and pasted with Ctrl+V"
         return f"clipboard set ({len(text)} chars)"
     return "action must be get, set or paste"
+
+
+@mcp.tool()
+@_safe
+def knowledge(action: str = "read", app: str = "", note: str = "", window: str = "") -> str:
+    """Keep durable, per-app facts that `explore` shows automatically.
+
+    action="append" records one short note (for example "zoom control is
+    bottom-right; Ctrl+D bookmarks in Firefox"); action="read" lists the notes
+    for an app; action="list" shows every app with notes; action="clear" deletes
+    one app's notes. `app` is a short key such as "canva", "figma", "excel";
+    explore also matches keys that appear in the window title or process name.
+    Notes persist in .runtime/knowledge/ across sessions, so useful discoveries
+    do not have to be relearned. Read-only sessions can read but not write.
+    """
+    action = (action or "read").strip().lower()
+    if action not in {"list", "read", "append", "clear"}:
+        return "action must be list, read, append or clear"
+    slug = _knowledge_slug(app) or _app_key_for_window(window)
+    if action == "list":
+        keys = _knowledge_keys()
+        if not keys:
+            return (
+                'knowledge: no notes yet; add one with '
+                'knowledge(action="append", app="canva", note="...")'
+            )
+        lines = [f"knowledge: {len(keys)} app(s) in {_knowledge_dir()}"]
+        for key in keys[:40]:
+            data = _knowledge_load(key)
+            count = len(data["notes"]) if data else 0
+            lines.append(f"  - {key} ({count} note(s))")
+        return "\n".join(lines)
+    if not slug:
+        return 'failed: pass app="canva" (or window="<title>") so the note has a home'
+    if action == "read":
+        data = _knowledge_load(slug)
+        if not data or not data["notes"]:
+            return f"knowledge {slug!r}: no notes yet"
+        lines = [
+            f"knowledge {slug!r}: {len(data['notes'])} note(s), "
+            f"updated {data['updated'] or 'unknown'}"
+        ]
+        for item in data["notes"][-25:]:
+            lines.append("  - " + item["text"])
+        if len(data["notes"]) > 25:
+            lines.append(f"  ({len(data['notes']) - 25} older note(s) omitted)")
+        return "\n".join(lines)
+    if _read_only():
+        return _read_only_block()
+    if _PAUSED:
+        return _paused_block()
+    if action == "append":
+        text = re.sub(r"\s+", " ", (note or "").replace("\r", " ").replace("\n", " "))
+        text = text.strip()[:_KNOWLEDGE_MAX_TEXT]
+        if not text:
+            return "failed: note must not be empty"
+        data = _knowledge_load(slug) or {"app": slug, "notes": []}
+        data["notes"].append(
+            {"at": datetime.now().isoformat(timespec="seconds"), "text": text}
+        )
+        _knowledge_save(slug, data["notes"])
+        return (
+            f"knowledge {slug!r}: saved note ({len(data['notes'])} total). "
+            "explore shows it on matching windows."
+        )
+    path = _knowledge_path(slug)
+    removed = 0
+    if path and os.path.isfile(path):
+        data = _knowledge_load(slug)
+        removed = len(data["notes"]) if data else 0
+        os.remove(path)
+    return f"knowledge {slug!r}: cleared {removed} note(s)"
 
 
 @mcp.tool()
@@ -3160,6 +3928,27 @@ def explore(window: str = "", max_items: int = 600) -> str:
     lines.append(header)
     if focus_item is not None:
         lines.append(f"focus: {_format_item(focus_item, _control_tags(focus_item))}")
+    exe = _process_exe(final["hwnd"])
+    if exe:
+        lines.append(f"app: {exe}")
+    notes = _knowledge_matches(final["window"], final["hwnd"])
+    if notes:
+        for data in notes:
+            lines.append(
+                f"knowledge {data['app']!r} ({len(data['notes'])} note(s); "
+                f'append with knowledge(action="append", app="{data["app"]}")):'
+            )
+            for item in data["notes"][-4:]:
+                lines.append("  - " + item["text"])
+    else:
+        lines.append(
+            "knowledge: no notes for this app yet; keep durable facts with "
+            'knowledge(action="append", app="canva", note="...")'
+        )
+    surface = _detect_design_surface(final)
+    if surface:
+        lines.append(f"capability: canvas-style surface ({surface['reason']})")
+        lines.append("weakness: " + surface["weakness"])
 
     lines.append("scrollables:")
     if scrollables:
@@ -4936,6 +5725,7 @@ def window_action(
 def runtime_status() -> str:
     """Report native runtime readiness: screen, input desktop, DPI, elevation, OCR, lease."""
     lease = bool(os.environ.get(PARENT_ENV))
+    active = int(_user32().GetForegroundWindow() or 0) if IS_WINDOWS else 0
     return json.dumps(
         {
             "python": sys.executable,
@@ -4943,11 +5733,13 @@ def runtime_status() -> str:
             "screen": list(pyautogui.size()),
             "monitors": _monitors(),
             "active_window": _active_window_title(),
+            "active_app": _process_exe(active),
             "screenshot_mapping": _shot,
             "session_token": "active",
             "launcher_lease": "active" if lease else "not configured",
             "read_only": _read_only(),
             "paused": _PAUSED,
+            "knowledge_dir": _knowledge_dir(),
             "health": _health(),
         },
         indent=2,

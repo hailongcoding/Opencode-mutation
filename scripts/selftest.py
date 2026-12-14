@@ -54,17 +54,18 @@ SERVER = os.path.join(HERE, "computer_use_mcp.py")
 AUDIT_LOG = os.path.join(ROOT, ".runtime", "logs", "actions.log")
 
 EXPECTED_TOOLS = {
-    "screenshot", "screen_info", "click", "move", "drag", "drag_element", "scroll",
-    "type_text", "press_keys", "key_down", "key_up", "hold_key", "mouse_button",
-    "clipboard", "list_windows", "focus_window", "close_window", "launch", "wait",
-    "ui_tree", "snapshot", "explore", "find_elements", "click_element",
-    "invoke_element", "set_element_text", "read_element", "wait_for_window",
-    "wait_for_element", "window_action", "runtime_status", "scroll_into_view",
-    "get_element_state", "read_table", "select_element", "menu", "file_dialog",
-    "find_text", "click_text", "highlight_element", "wait_for_idle",
-    "wait_for_change", "pause", "release_all",
+    "screenshot", "screen_info", "click", "move", "probe", "drag", "drag_element",
+    "scroll", "type_text", "press_keys", "key_down", "key_up", "hold_key",
+    "mouse_button", "clipboard", "knowledge", "list_windows", "focus_window",
+    "close_window", "launch", "wait", "ui_tree", "snapshot", "explore",
+    "find_elements", "click_element", "invoke_element", "set_element_text",
+    "read_element", "wait_for_window", "wait_for_element", "window_action",
+    "runtime_status", "scroll_into_view", "get_element_state", "read_table",
+    "select_element", "menu", "file_dialog", "find_text", "click_text",
+    "highlight_element", "wait_for_idle", "wait_for_change", "pause",
+    "release_all",
 }
-EXPECTED_TOOL_COUNT = 44
+EXPECTED_TOOL_COUNT = 46
 
 # The computer-use grant must not become a shell/git/process-admin grant. The
 # launcher's auto-update is not callable from the model; keep it that way.
@@ -73,7 +74,7 @@ FORBIDDEN_TOOLS = {
     "process", "registry", "service",
 }
 
-PROBE = "selftest 123 — Lý Thái Tổ"
+PROBE = "selftest 123 — café déjà vu"
 results: list[tuple[str, bool, str]] = []
 
 
@@ -125,12 +126,34 @@ def window_rect(listing: str, title: str) -> tuple[int, int, int, int] | None:
     return None
 
 
+def image_point(tree_text: str, reply, label: str) -> tuple[int, int] | None:
+    """Center of a named control in the screenshot returned by snapshot/explore."""
+    box = re.search(
+        rf"\[(-?\d+),(-?\d+),(\d+),(\d+)\] {re.escape(label)}", tree_text
+    )
+    header = re.search(r"rect=\((-?\d+), (-?\d+), (\d+), (\d+)\)", tree_text)
+    size = image_size(reply)
+    if not (box and header and size):
+        return None
+    left, top, width, height = (int(value) for value in box.groups())
+    win_left, win_top, win_width, win_height = (
+        int(value) for value in header.groups()
+    )
+    if win_width <= 0 or win_height <= 0:
+        return None
+    return (
+        int((left - win_left + width / 2) * size[0] / win_width),
+        int((top - win_top + height / 2) * size[1] / win_height),
+    )
+
+
 # Every tool that changes the desktop. The read-only and paused policies must
 # refuse all of them; this table keeps those two checks exhaustive instead of
 # sampling a few actions.
 MUTATING_CALLS = {
     "click": {"x": 1, "y": 1},
     "move": {"x": 1, "y": 1},
+    "probe": {"x": 1, "y": 1},
     "drag": {"x1": 1, "y1": 1, "x2": 2, "y2": 2},
     "drag_element": {"source": "a", "destination": "b"},
     "scroll": {"amount": 1},
@@ -140,6 +163,7 @@ MUTATING_CALLS = {
     "key_up": {"keys": "shift"},
     "hold_key": {"keys": "shift", "seconds": 0.1},
     "mouse_button": {"action": "down"},
+    "knowledge": {"action": "append", "app": "selftest", "note": "x"},
     "focus_window": {"title": "__missing_window__"},
     "close_window": {"title": "__missing_window__"},
     "launch": {"target": "cmd.exe"},
@@ -230,7 +254,12 @@ def audit_since(offset: int) -> str:
 
 
 async def main() -> int:
-    env = {**os.environ, "COMPUTER_USE_SESSION_TOKEN": "selftest"}
+    knowledge_dir = tempfile.mkdtemp(prefix="opencode-knowledge-")
+    env = {
+        **os.environ,
+        "COMPUTER_USE_SESSION_TOKEN": "selftest",
+        "COMPUTER_USE_KNOWLEDGE_DIR": knowledge_dir,
+    }
     env["COMPUTER_USE_READ_ONLY"] = "0"
     params = StdioServerParameters(
         command=sys.executable, args=[SERVER], env=env, cwd=ROOT
@@ -273,9 +302,23 @@ async def main() -> int:
                 if server_instructions
                 else "no instructions",
             )
+            record(
+                "server instructions mention probe/receipts/canvas",
+                "`probe(x, y)`" in server_instructions
+                and "receipt:" in server_instructions
+                and "canvas-style surface" in server_instructions
+                and 'knowledge(action="append"' in server_instructions,
+                "probe, receipt, canvas weakness and knowledge documented",
+            )
 
             status, _ = await call(session, "runtime_status")
             record("runtime_status", '"session_token": "active"' in status)
+            record(
+                "runtime_status knowledge dir + active app",
+                knowledge_dir.replace("\\", "\\\\") in status
+                and '"active_app"' in status,
+                "knowledge dir redirected to the temp folder",
+            )
             record(
                 "audit log",
                 '"tool": "runtime_status"' in audit_since(audit_offset),
@@ -350,7 +393,7 @@ async def main() -> int:
             original_text = ""
             if original_clipboard.startswith("clipboard (") and "\n" in original_clipboard:
                 original_text = original_clipboard.split("\n", 1)[1]
-            payload = "line one — Lý 🐉\nline two"
+            payload = "line one — café 🐉\nline two"
             await call(session, "clipboard", action="set", text=payload)
             got, _ = await call(session, "clipboard", action="get")
             record(
@@ -457,7 +500,7 @@ async def main() -> int:
                             clicked2[:90],
                         )
 
-                    await call(session, "type_text", text=PROBE)
+                    typed_reply, _ = await call(session, "type_text", text=PROBE)
                     deadline = time.monotonic() + 6.0
                     received = ""
                     while time.monotonic() < deadline:
@@ -473,6 +516,14 @@ async def main() -> int:
                         "type_text reaches another app",
                         PROBE in received,
                         repr(received[:60]),
+                    )
+                    record(
+                        "type_text receipt",
+                        "receipt:" in typed_reply
+                        and "changed" in typed_reply.split("receipt:", 1)[-1],
+                        typed_reply.split("receipt:", 1)[-1].strip()[:80]
+                        if "receipt:" in typed_reply
+                        else "no receipt",
                     )
                     record(
                         "audit redacts typed text",
@@ -705,6 +756,33 @@ async def main() -> int:
                             "TestField" in by_hwnd,
                             by_hwnd.replace("\n", " ")[:100],
                         )
+
+                    # --- durable per-app knowledge -----------------------------
+                    saved_note, _ = await call(
+                        session, "knowledge", action="append", app="powershell",
+                        note="selftest note: scratch UIA window runs in powershell",
+                    )
+                    read_note, _ = await call(
+                        session, "knowledge", action="read", app="powershell"
+                    )
+                    noted_explore, _ = await call(
+                        session, "explore", window=uia_title, max_items=300
+                    )
+                    record(
+                        "knowledge (append + read + explore)",
+                        saved_note.startswith("knowledge 'powershell': saved note")
+                        and "selftest note" in read_note
+                        and "knowledge 'powershell'" in noted_explore
+                        and "selftest note" in noted_explore,
+                        next(
+                            (
+                                line
+                                for line in noted_explore.splitlines()
+                                if "selftest note" in line
+                            ),
+                            saved_note[:100],
+                        )[:110],
+                    )
                     still_zero, _ = await call(
                         session, "scroll", amount=0, target="ExplorePanel",
                         window=uia_title,
@@ -1315,8 +1393,8 @@ async def main() -> int:
                         action="move", x=80, y=80,
                     )
                     await asyncio.sleep(0.4)
-                    pix_text, _ = await call(
-                        session, "snapshot", window=uia_title, max_items=40,
+                    pix_text, pix_reply = await call(
+                        session, "snapshot", window=uia_title, max_items=140,
                         screenshot=True, annotate=False,
                     )
                     shot_info = re.search(
@@ -1350,6 +1428,86 @@ async def main() -> int:
                         record(
                             "move (screenshot mapping)", False,
                             "no screenshot header",
+                        )
+
+                    # --- affordance probe + action receipts --------------------
+                    button_point = image_point(pix_text, pix_reply, "Test Button")
+                    if button_point:
+                        probed, _ = await call(
+                            session, "probe", x=button_point[0], y=button_point[1]
+                        )
+                        record(
+                            "probe (cursor + element + hint)",
+                            "cursor:" in probed
+                            and "element: Button 'Test Button'" in probed
+                            and "hint:" in probed,
+                            probed.replace("\n", " | ")[:130],
+                        )
+                    else:
+                        record(
+                            "probe (cursor + element + hint)", False,
+                            "Test Button point not found",
+                        )
+
+                    radio_point = image_point(pix_text, pix_reply, "Jupiter")
+                    if radio_point:
+                        radio_click, _ = await call(
+                            session, "click", x=radio_point[0], y=radio_point[1]
+                        )
+                        radio_receipt = radio_click.split("receipt:", 1)[-1].strip()
+                        record(
+                            "click receipt (visible change)",
+                            "receipt:" in radio_click
+                            and "changed" in radio_receipt
+                            and "no visible change" not in radio_receipt,
+                            radio_receipt[:110] if radio_receipt else "no receipt",
+                        )
+                    else:
+                        record(
+                            "click receipt (visible change)", False,
+                            "Jupiter point not found",
+                        )
+
+                    image_bounds = image_size(pix_reply)
+                    if image_bounds:
+                        # A click on the empty form background is a canvas-like
+                        # target: no UIA action, so the receipt also reads the
+                        # panel tree for a selection readout. Pick a point in
+                        # the empty strip below the tabs (proportional, so a DPI
+                        # change keeps it off the controls).
+                        empty_x = int(image_bounds[0] * 0.61)
+                        empty_y = int(image_bounds[1] * 0.94)
+                        await call(session, "explore", window=uia_title, max_items=600)
+                        background_replies = []
+                        for _attempt in range(3):
+                            background_reply, _ = await call(
+                                session, "click", x=empty_x, y=empty_y
+                            )
+                            background_replies.append(background_reply)
+                        first_receipt = background_replies[0].split("receipt:", 1)[-1]
+                        last_receipt = background_replies[-1]
+                        record(
+                            "click receipt (canvas panel delta)",
+                            "panel/control" in first_receipt
+                            and "no visible change" in first_receipt,
+                            first_receipt.strip()[:110]
+                            if first_receipt.strip()
+                            else "no receipt",
+                        )
+                        record(
+                            "receipt warning after 3 no-op actions",
+                            "WARNING" in last_receipt
+                            and "verified actions changed nothing" in last_receipt,
+                            last_receipt.splitlines()[-1][:110],
+                        )
+                    else:
+                        record(
+                            "click receipt (canvas panel delta)", False,
+                            "no screenshot image",
+                        )
+                        record(
+                            "receipt warning after 3 no-op actions", False,
+                            "no screenshot image",
                         )
 
                     before, _ = await call(session, "list_windows")
@@ -1505,11 +1663,70 @@ async def main() -> int:
                 except OSError:
                     pass
 
+            # --- canvas-style apps declare their weakness ----------------------
+            # The same fixture with a design-app title must be identified as a
+            # canvas surface, and explore must state the limitation instead of
+            # pretending the painted document is addressable.
+            canvas_state = os.path.join(
+                tempfile.gettempdir(), f"opencode-canvas-{uuid.uuid4().hex[:8]}.txt"
+            )
+            canvas_title = f"Canva design {uuid.uuid4().hex[:6]}"
+            canvas_proc = subprocess.Popen(
+                [
+                    "powershell.exe", "-NoProfile", "-STA",
+                    "-ExecutionPolicy", "Bypass", "-File",
+                    uia_script, canvas_title, canvas_state,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                canvas_waited, _ = await call(
+                    session, "wait_for_window", title=canvas_title, timeout=20
+                )
+                if canvas_waited.startswith("appeared after"):
+                    canvas_text, _ = await call(
+                        session, "explore", window=canvas_title, max_items=250
+                    )
+                    record(
+                        "explore detects canvas-style surface",
+                        "capability: canvas-style surface" in canvas_text
+                        and "known design app: canva" in canvas_text
+                        and "weakness:" in canvas_text
+                        and "ask whether to continue" in canvas_text,
+                        next(
+                            (
+                                line
+                                for line in canvas_text.splitlines()
+                                if line.startswith("capability:")
+                            ),
+                            "missing",
+                        )[:110],
+                    )
+                else:
+                    record(
+                        "explore detects canvas-style surface", False,
+                        canvas_waited[:90],
+                    )
+            finally:
+                await call(session, "close_window", title=canvas_title, wait=2)
+                if canvas_proc.poll() is None:
+                    canvas_proc.terminate()
+                    try:
+                        canvas_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        canvas_proc.kill()
+                try:
+                    os.remove(canvas_state)
+                except OSError:
+                    pass
+
     # --- read-only policy: a second server process, same runtime -----------
     ro_env = {
         **os.environ,
         "COMPUTER_USE_SESSION_TOKEN": "selftest-ro",
         "COMPUTER_USE_READ_ONLY": "1",
+        "COMPUTER_USE_KNOWLEDGE_DIR": knowledge_dir,
     }
     ro_params = StdioServerParameters(
         command=sys.executable, args=[SERVER], env=ro_env, cwd=ROOT
@@ -1545,6 +1762,13 @@ async def main() -> int:
                 "read-only clipboard get",
                 clipboard_get.startswith("clipboard ("),
                 clipboard_get.splitlines()[0][:90] if clipboard_get else "no text",
+            )
+
+            ro_knowledge, _ = await call(session, "knowledge", action="list")
+            record(
+                "read-only knowledge read",
+                ro_knowledge.startswith("knowledge"),
+                ro_knowledge.splitlines()[0][:90] if ro_knowledge else "no text",
             )
 
             ro_failures = []
@@ -1616,6 +1840,8 @@ async def main() -> int:
             helper.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+
+    shutil.rmtree(knowledge_dir, ignore_errors=True)
 
     failed = [name for name, ok, _ in results if not ok]
     if failed:

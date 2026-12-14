@@ -96,6 +96,14 @@ This is a short reconnaissance pass, not exhaustive wandering.
 - Do not re-snapshot after every keystroke. Explore or snapshot once, act on
   several controls, then verify with a cheap read and a fresh look only when
   the tree has actually changed.
+- When it is not obvious whether something is clickable, editable, draggable or
+  hoverable, call `probe(x, y)` before committing: it hovers, reports the cursor
+  shape (hand = clickable, I-beam = editable, resize = movable), the element
+  under the pointer and the actions it supports, any tooltip, and hover pixel
+  changes. In a canvas app this is the only affordance signal you get.
+- Pixel actions return a receipt (see below). Treat "no visible change" as
+  failure, not success, and do not repeat the same click hoping for a different
+  result.
 
 ### Think like a curious human
 
@@ -115,6 +123,33 @@ This is a short reconnaissance pass, not exhaustive wandering.
   block the task.
 - When two routes are plausible, prefer the one that is reversible, visible and
   cheap to verify.
+
+### Receipts: did the action actually happen?
+
+`click`, `drag`, `type_text` and `press_keys` finish with a `receipt:` line
+describing what visibly changed: the percentage of the window that changed and
+where, whether a new window appeared, and whether the active window changed.
+For canvas-like clicks (a point with no direct accessible action) the receipt
+also reads the panel/control tree and lists what appeared or disappeared, which
+is how you infer what got selected or edited.
+
+- "no visible change" means the action did not land: stop, re-observe
+  (`snapshot`/`explore`/`probe`), and choose a different route. Do not retry
+  the same coordinate.
+- Three no-change receipts in a row produce a WARNING. That is the moment to
+  stop and tell the user this may be beyond reliable control here, and to ask
+  whether to continue anyway.
+- Pass `verify=False` only when you deliberately want a fire-and-forget action
+  with no comparison.
+
+### Per-app knowledge
+
+`explore` prints `knowledge` notes it has for the active app, matched by window
+title or process name. When you learn something durable (a shortcut, a panel
+location, a reliable route), save it with
+`knowledge(action="append", app="canva", note="...")`. Use `action="read"` or
+`action="list"` to review notes, and `action="clear"` to delete one app's notes.
+This survives sessions, so the next run does not relearn the same app.
 
 Before concluding that a control is missing, check the likely hiding places:
 
@@ -165,6 +200,8 @@ Explore more when the task requires it or the user asks.
 | Scroll a specific pane | `scroll(target=..., window=...)`; `scroll(horizontal=true)` for sideways |
 | Bring a scrolled-away item into view | `scroll_into_view` |
 | Keep targeting a window whose title changes | pass `window="hwnd:<id>"` (from `list_windows`/`explore`) |
+| Check if something is clickable/editable/draggable | `probe(x, y)` (hover: cursor, element, capabilities, tooltip, hover diff) |
+| Remember facts about an app | `knowledge(action="append", app="canva", note="...")`; `explore` shows matching notes |
 | Drag one control onto another | `drag_element` |
 | Focus, minimize, restore, move, resize, close a window | `focus_window`, `window_action`, `close_window` |
 | Start an application | `launch`, then `wait_for_window` |
@@ -188,6 +225,9 @@ a fresh screenshot immediately before using its coordinates.
 - After typing, read the field back with `read_element`. After a click, check
   the expected state with `get_element_state` or a small `snapshot`. After a
   table edit, re-read the affected rows.
+- A receipt is a first check, not proof of the intended effect: it says
+  something changed, not that the right thing changed. Confirm the expected
+  state afterwards, especially when several controls look alike.
 - Use `highlight_element` only when the user wants to see where you are
   working; it is a live overlay, not a verification tool.
 
@@ -227,11 +267,20 @@ quietly switch without saying why.
   from `list_windows`/`explore` and pass `window="hwnd:1234"` instead of a
   title. Use `fetch` only to read a URL's content, not to click or fill a page.
 - **Canvas editors (Canva, Figma, web Photoshop):** the design surface is one
-  canvas, so individual objects usually have no accessible name. Treat the
-  canvas as pixels, but keep the surrounding panels in the element tree:
-  - `explore` first. Toolbar and panel buttons, sliders and fields usually do
-    have names, so use `click_element`/`set_element_text` for those instead of
-    pixel guesses.
+  canvas, so individual objects usually have no accessible name. `explore`
+  announces this with `capability: canvas-style surface (...)` plus a
+  `weakness:` line and a reason (a known design app, or a huge unnamed surface
+  with no accessible children).
+  - Say it to the user as soon as `explore` reports it (or once actions stop
+    changing anything): name the weakness, name the reason, then ask whether to
+    continue anyway or use a deterministic route (export, the app's API/plugin,
+    or a manual edit). Do not silently grind on pixels.
+  - Treat the canvas as pixels, but keep the surrounding panels in the element
+    tree: `explore` first, then use `click_element`/`set_element_text` for the
+    named toolbar, panel buttons, sliders and fields.
+  - Use `probe(x, y)` to check an ambiguous spot before clicking, and read the
+    receipt after each canvas click: "no visible change" means the click missed
+    the object.
   - Take a fresh screenshot of the *same* window immediately before a canvas
     click. Never reuse coordinates after a zoom, a panel switch, or a selection
     change; window and monitor screenshots have different coordinate spaces.
