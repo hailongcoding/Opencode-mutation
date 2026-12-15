@@ -38,6 +38,13 @@
     written next to it with a .new suffix. .runtime, vendor and files you add
     are never touched. Use -NoUpdate to skip the check.
 
+    Local source modifications are reported with a warning at every launch.
+    The launcher checks the tracked PowerShell scripts and runs an MCP server
+    self-check before opening a session. If startup fails while local edits
+    are present, the latest working GitHub release is restored and the edited
+    files are copied to .runtime\backup\local-modifications\<timestamp>\ as
+    plain backup files (not a separate version).
+
     -ReadOnly (or --read-only) keeps the inspection tools but blocks every input,
     window and launch action inside the MCP server. Ctrl+Alt+F12 pauses
     automation at any time and releases held input. Every tool call is audited in
@@ -118,6 +125,35 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Last-resort recovery for a terminating startup error that survives the normal
+# preflight. Recover-Launcher.ps1 is self-contained so it can still repair a
+# broken update_lib.ps1 or launcher script. Exit code 90 tells Computer-Use.cmd
+# to start the launcher once more with the repaired files.
+trap {
+    $trapMessage = [string]$_.Exception.Message
+    Write-Host ""
+    Write-Host ("[computer-use] Startup error: {0}" -f $trapMessage) -ForegroundColor Red
+    $recoverScript = Join-Path $PSScriptRoot "Recover-Launcher.ps1"
+    if (Test-Path -LiteralPath $recoverScript -PathType Leaf) {
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $recoverCode = 1
+        try {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $recoverScript -Reason $trapMessage
+            $recoverCode = $LASTEXITCODE
+        } catch {
+            $recoverCode = 1
+        } finally {
+            $ErrorActionPreference = $previousPreference
+        }
+        if ($recoverCode -eq 0) {
+            Write-Host "  [ok] Restored the latest working release; retrying the launcher." -ForegroundColor Green
+            exit 90
+        }
+    }
+    exit 1
+}
 
 # Where the user actually invoked the launcher. All launcher internals resolve
 # against $script:Root, but OpenCode's project folder should default to this.
@@ -574,17 +610,9 @@ function Show-LauncherStatus {
         Write-Step "Note: this is a git checkout; the shipped manifest can lag behind main."
     }
 
-    $modified = New-Object System.Collections.Generic.List[string]
-    $missing = New-Object System.Collections.Generic.List[string]
-    foreach ($key in ($baseline.files.Keys | Sort-Object)) {
-        $full = Join-Path $script:Root ($key -replace '/', [IO.Path]::DirectorySeparatorChar)
-        $fp = Get-UpdateFingerprint -Path $full -RelativePath $key
-        if (-not $fp) {
-            $missing.Add($key)
-        } elseif ($fp.sha256 -ne $baseline.files[$key].sha256) {
-            $modified.Add($key)
-        }
-    }
+    $changes = Get-UpdateLocalChanges -Root $script:Root -BaselineFiles $baseline.files
+    $modified = @($changes.Modified)
+    $missing = @($changes.Missing)
 
     Write-Step "Tracked files: $($baseline.files.Count)"
     if ($modified.Count -eq 0) {
@@ -596,6 +624,10 @@ function Show-LauncherStatus {
     if ($missing.Count -gt 0) {
         Write-Step "Missing ($($missing.Count)):"
         foreach ($p in $missing) { Write-Host "    ! $p" -ForegroundColor Yellow }
+    }
+    if ($changes.Total -gt 0 -and -not $noUpdateMode) {
+        Write-Step "Startup recovery: if local edits break startup, the latest release is restored"
+        Write-Step "and your copies are saved under .runtime\backup\local-modifications\."
     }
 
     if ($noUpdateMode) {
@@ -949,6 +981,374 @@ function Get-SumForAsset {
     }
 }
 
+function Get-LauncherLocalChanges {
+    $baseline = Read-UpdateManifest $script:BaselinePath
+    $source = "local baseline"
+    if (-not $baseline) {
+        $baseline = Read-UpdateManifest $script:ManifestPath
+        $source = "shipped manifest"
+    }
+    if (-not $baseline) { return $null }
+    $changes = Get-UpdateLocalChanges -Root $script:Root -BaselineFiles $baseline.files
+    return [pscustomobject]@{
+        Baseline = $baseline
+        Source   = $source
+        Modified = $changes.Modified
+        Missing  = $changes.Missing
+        Total    = $changes.Total
+    }
+}
+
+function Show-LocalModificationWarning {
+    param([object]$State)
+    if (-not $State -or $State.Total -le 0) { return $false }
+
+    $items = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($State.Modified)) { $items.Add("M $p") }
+    foreach ($p in @($State.Missing)) { $items.Add("! $p") }
+
+    Write-Warn "Local source modifications detected ($($State.Total) tracked file(s)):"
+    foreach ($item in @($items | Select-Object -First 12)) {
+        Write-Host ("    " + $item) -ForegroundColor Yellow
+    }
+    if ($items.Count -gt 12) {
+        Write-Step ("    ... and {0} more" -f ($items.Count - 12))
+    }
+    Write-Step "These files are kept across updates. If they stop startup, the launcher"
+    Write-Step "restores the latest GitHub release and saves your copies under"
+    Write-Step ".runtime\backup\local-modifications\ (plain backup files, not a version)."
+    return $true
+}
+
+# Restore the tracked tree from the latest GitHub release (or the cached last
+# release if GitHub is unreachable). Edited files are copied to a timestamped
+# backup folder outside the release tree first.
+function Invoke-LocalModificationRecovery {
+    param(
+        [string]$Reason = "",
+        [scriptblock]$OnLine
+    )
+    $result = [pscustomobject]@{
+        Status     = "skipped"
+        Message    = ""
+        Version    = ""
+        BackupPath = ""
+        BackedUp   = 0
+        Restored   = 0
+        Removed    = 0
+        Source     = ""
+        Warning    = $false
+        Lines      = @()
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $addLine = {
+        param([string]$Line)
+        $lines.Add($Line)
+        if ($OnLine) { $null = & $OnLine $Line }
+    }
+    $staging = ""
+    $zipPath = Join-Path $script:UpdateDir "recovery.zip"
+    $sumsPath = Join-Path $script:UpdateDir "SHA256SUMS.recovery"
+
+    try {
+        $state = Get-LauncherLocalChanges
+        if (-not $state) {
+            $result.Message = "Recovery skipped: no manifest or baseline is available."
+            return $result
+        }
+        if ($state.Total -le 0) {
+            $result.Message = "Recovery skipped: no local source modifications detected."
+            return $result
+        }
+        if ($Reason) { & $addLine "> startup failure: $Reason" }
+
+        $baseline = $state.Baseline
+        $repo = $script:RepoSlug
+        if ($baseline.repo) { $repo = $baseline.repo }
+        New-Item -ItemType Directory -Force -Path $script:UpdateDir | Out-Null
+
+        $staging = Join-Path $script:UpdateDir "recovery-staging"
+        $manifestJson = ""
+        $releaseVersion = ""
+        $sourceLabel = ""
+        $ready = $false
+        $stagedManifest = $null
+
+        $release = Get-UpdateLatestRelease -Repo $repo
+        if ($release -and $release.status -eq "ok") {
+            $zipName = "computer-use-$($release.version).zip"
+            if ($release.assets.ContainsKey($zipName)) {
+                try {
+                    & $addLine "> recovery download $zipName"
+                    Save-Download $release.assets[$zipName] $zipPath
+                    if ($release.assets.ContainsKey("SHA256SUMS")) {
+                        Save-Download $release.assets["SHA256SUMS"] $sumsPath
+                        $line = Get-Content -LiteralPath $sumsPath -ErrorAction SilentlyContinue |
+                            Where-Object { $_ -match [regex]::Escape($zipName) } |
+                            Select-Object -First 1
+                        if ($line) {
+                            $expected = ($line.Trim() -split '\s+')[0]
+                            Assert-Sha256 $zipPath $expected "Release v$($release.version)"
+                            & $addLine "  checksum ok"
+                        }
+                    }
+                    Expand-Zip $zipPath $staging
+                    $candidate = Read-UpdateManifest (Join-Path $staging "manifest.json")
+                    if (-not $candidate) { throw "The release has no readable manifest.json." }
+                    $candidateVersion = Format-UpdateVersion $candidate.version
+                    if ($candidateVersion -ne (Format-UpdateVersion $release.version)) {
+                        throw "The release manifest says v$($candidate.version), not v$($release.version)."
+                    }
+                    foreach ($key in $candidate.files.Keys) {
+                        $staged = Join-Path $staging ($key -replace '/', [IO.Path]::DirectorySeparatorChar)
+                        $fp = Get-UpdateFingerprint -Path $staged -RelativePath $key
+                        if (-not (Test-UpdateEqual $fp $candidate.files[$key])) {
+                            throw "The release file $key does not match its manifest."
+                        }
+                    }
+                    $stagedManifest = $candidate
+                    $manifestJson = Get-Content -LiteralPath (Join-Path $staging "manifest.json") -Raw -Encoding UTF8
+                    $releaseVersion = $candidateVersion
+                    $sourceLabel = "GitHub release"
+                    $ready = $true
+                } catch {
+                    & $addLine "  latest release unavailable: $($_.Exception.Message)"
+                }
+            } else {
+                & $addLine "  latest release has no $zipName asset"
+            }
+        } else {
+            $why = ""
+            if ($release) { $why = [string]$release.message }
+            & $addLine "  GitHub release lookup failed: $why"
+        }
+
+        if (-not $ready) {
+            $cachedZip = Join-Path $script:UpdateDir "last.zip"
+            if (Test-Path -LiteralPath $cachedZip -PathType Leaf) {
+                & $addLine "> recovery using cached last release"
+                Expand-Zip $cachedZip $staging
+                $candidate = Read-UpdateManifest (Join-Path $staging "manifest.json")
+                if (-not $candidate) { throw "The cached release has no readable manifest.json." }
+                foreach ($key in $candidate.files.Keys) {
+                    $staged = Join-Path $staging ($key -replace '/', [IO.Path]::DirectorySeparatorChar)
+                    $fp = Get-UpdateFingerprint -Path $staged -RelativePath $key
+                    if (-not (Test-UpdateEqual $fp $candidate.files[$key])) {
+                        throw "The cached release file $key does not match its manifest."
+                    }
+                }
+                $stagedManifest = $candidate
+                $manifestJson = Get-Content -LiteralPath (Join-Path $staging "manifest.json") -Raw -Encoding UTF8
+                $releaseVersion = Format-UpdateVersion $candidate.version
+                $sourceLabel = "cached last release"
+                $ready = $true
+            }
+        }
+        if (-not $ready) {
+            throw "Could not obtain a verifiable working release from GitHub or .runtime\update\last.zip."
+        }
+
+        $backup = Backup-UpdateLocalChanges -Root $script:Root -BackupRoot $script:BackupRoot -Changes $state
+        $result.BackupPath = $backup.Path
+        $result.BackedUp = @($backup.Files).Count
+        if ($backup.Path) {
+            & $addLine "  saved $($result.BackedUp) modified file(s) to $($backup.Path)"
+        }
+
+        $restore = Restore-UpdateReleaseFiles -Root $script:Root -ReleaseRoot $staging `
+            -NewFiles $stagedManifest.files -PreviousFiles $baseline.files
+        if ($restore.Errors.Count -gt 0) {
+            foreach ($errorLine in $restore.Errors) { & $addLine "  error: $errorLine" }
+            $result.Status = "failed"
+            $result.Warning = $true
+            $result.Message = "Recovery incomplete: $($restore.Errors.Count) file(s) could not be restored."
+            return $result
+        }
+
+        $tmp = $script:BaselinePath + ".tmp"
+        [IO.File]::WriteAllText($tmp, $manifestJson, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $script:BaselinePath -Force
+        $manifestTmp = $script:ManifestPath + ".tmp"
+        [IO.File]::WriteAllText($manifestTmp, $manifestJson, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $manifestTmp -Destination $script:ManifestPath -Force
+
+        $recoveredAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        $stateRecord = [ordered]@{
+            version        = $releaseVersion
+            installedAt    = $recoveredAt
+            source         = "recovery"
+            previousSource = $state.Source
+            recoveredAt    = $recoveredAt
+            recoveryBackup = $backup.Path
+            restored       = $restore.Restored
+            removed        = $restore.Removed
+        }
+        [IO.File]::WriteAllText(
+            $script:StatePath,
+            (($stateRecord | ConvertTo-Json -Depth 4) + "`n"),
+            (New-Object Text.UTF8Encoding($false))
+        )
+
+        $result.Status = "recovered"
+        $result.Version = $releaseVersion
+        $result.Restored = $restore.Restored
+        $result.Removed = $restore.Removed
+        $result.Source = $sourceLabel
+        $savedNote = "No edited files needed backing up."
+        if ($backup.Path) {
+            $savedNote = "Your modified files were saved to $($backup.Path) (plain backup, not a separate version)."
+        }
+        $result.Message = "Restored $sourceLabel v$releaseVersion ($($restore.Restored) file(s) restored, $($restore.Removed) removed). $savedNote"
+        & $addLine "  restored v$releaseVersion from $sourceLabel"
+        return $result
+    } catch {
+        $result.Status = "failed"
+        $result.Warning = $true
+        $result.Message = "Recovery failed: $($_.Exception.Message)"
+        & $addLine "  recovery failed: $($_.Exception.Message)"
+        return $result
+    } finally {
+        if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $sumsPath) { Remove-Item -LiteralPath $sumsPath -Force -ErrorAction SilentlyContinue }
+        if ($staging -and (Test-Path -LiteralPath $staging)) {
+            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $result.Lines = $lines.ToArray()
+    }
+}
+
+function Test-ComputerUseServer {
+    param(
+        [string]$Python,
+        [string]$Server,
+        [int]$TimeoutSec = 30
+    )
+    $stdoutPath = [IO.Path]::GetTempFileName()
+    $stderrPath = [IO.Path]::GetTempFileName()
+    $stdinPath = [IO.Path]::GetTempFileName()
+    $savedToken = $env:COMPUTER_USE_SESSION_TOKEN
+    $savedParent = $env:COMPUTER_USE_PARENT_PID
+    $savedReadOnly = $env:COMPUTER_USE_READ_ONLY
+    try {
+        $env:COMPUTER_USE_SESSION_TOKEN = "startup-preflight"
+        $env:COMPUTER_USE_PARENT_PID = "$PID"
+        Remove-Item Env:\COMPUTER_USE_READ_ONLY -ErrorAction SilentlyContinue
+        $argLine = '"' + ($Server -replace '"', '\"') + '" --self-check'
+        $process = Start-Process -FilePath $Python -ArgumentList $argLine `
+            -NoNewWindow -PassThru -RedirectStandardInput $stdinPath `
+            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        $timedOut = $false
+        if (-not $process.WaitForExit($TimeoutSec * 1000)) {
+            $timedOut = $true
+            try { $process.Kill() } catch { }
+            $null = $process.WaitForExit(5000)
+        }
+        $stdout = ""
+        $stderr = ""
+        try { $stdout = Get-Content -LiteralPath $stdoutPath -Raw -ErrorAction SilentlyContinue } catch { }
+        try { $stderr = Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue } catch { }
+        $text = (([string]$stdout + "`n" + [string]$stderr) -replace "`r", "").Trim()
+        # Old releases may ignore --self-check and start the stdio server. Seeing
+        # the normal startup banner (with stdin closed) also proves startup.
+        $ok = ($text -match 'self-check ok') -or ($text -match 'MCP server up')
+        $detail = ""
+        if (-not $ok) {
+            if ($timedOut -and -not $text) {
+                $detail = "server self-check timed out after $TimeoutSec s"
+            } else {
+                $detail = $text
+                if (-not $detail) { $detail = "exit code $($process.ExitCode)" }
+                $detail = ((@($detail -split "`n") | Select-Object -First 12) -join "`n").Trim()
+            }
+        }
+        return [pscustomobject]@{ Ok = $ok; Detail = $detail }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Detail = $_.Exception.Message }
+    } finally {
+        if ($null -eq $savedToken) {
+            Remove-Item Env:\COMPUTER_USE_SESSION_TOKEN -ErrorAction SilentlyContinue
+        } else {
+            $env:COMPUTER_USE_SESSION_TOKEN = $savedToken
+        }
+        if ($null -eq $savedParent) {
+            Remove-Item Env:\COMPUTER_USE_PARENT_PID -ErrorAction SilentlyContinue
+        } else {
+            $env:COMPUTER_USE_PARENT_PID = $savedParent
+        }
+        if ($null -ne $savedReadOnly) { $env:COMPUTER_USE_READ_ONLY = $savedReadOnly }
+        Remove-Item -LiteralPath $stdoutPath, $stderrPath, $stdinPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-LauncherStartupSources {
+    $issues = New-Object System.Collections.Generic.List[string]
+    $state = Get-LauncherLocalChanges
+    $ps1Paths = New-Object System.Collections.Generic.List[string]
+    if ($state) {
+        foreach ($key in ($state.Baseline.files.Keys | Sort-Object)) {
+            if ($key -match '\.ps1$') { $ps1Paths.Add($key) }
+        }
+    }
+    foreach ($critical in @("scripts/Start-ComputerUse.ps1", "scripts/update_lib.ps1")) {
+        if (-not ($ps1Paths -contains $critical)) { $ps1Paths.Add($critical) }
+    }
+    foreach ($rel in $ps1Paths) {
+        $full = Join-Path $script:Root ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+        $tokens = $null
+        $parseErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($full, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors -and $parseErrors.Count -gt 0) {
+            $issues.Add("PowerShell parse error in ${rel}: $($parseErrors[0].Message)")
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $script:ServerScript -PathType Leaf)) {
+        $issues.Add("Missing MCP server script: $($script:ServerScript)")
+    } elseif ($script:VenvPy -and (Test-Path -LiteralPath $script:VenvPy -PathType Leaf)) {
+        $serverCheck = Test-ComputerUseServer -Python $script:VenvPy -Server $script:ServerScript
+        if (-not $serverCheck.Ok) {
+            $issues.Add("MCP server self-check failed: $($serverCheck.Detail)")
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok     = ($issues.Count -eq 0)
+        Issues = @($issues.ToArray())
+    }
+}
+
+function Resolve-LauncherStartupSources {
+    $check = Test-LauncherStartupSources
+    if ($check.Ok) { return }
+
+    $issues = @($check.Issues)
+    $reasonText = $issues -join "; "
+    Write-Warn "Startup check failed: $reasonText"
+    $state = Get-LauncherLocalChanges
+    $finalIssues = $issues
+    if ($state -and $state.Total -gt 0) {
+        Write-Warn "Local source modifications detected ($($state.Total) file(s)); attempting recovery with the latest working release..."
+        $recovery = Invoke-LocalModificationRecovery -Reason $reasonText -OnLine {
+            param([string]$Line)
+            Write-Step $Line
+        }
+        if ($recovery.Status -eq "recovered") {
+            Write-Ok $recovery.Message
+            $retry = Test-LauncherStartupSources
+            if ($retry.Ok) { return }
+            $finalIssues = @($retry.Issues)
+            Write-Warn "Startup check still fails after recovery: $($finalIssues -join '; ')"
+        } else {
+            Write-Warn $recovery.Message
+            $finalIssues = @($issues) + @($recovery.Message)
+        }
+    } else {
+        Write-Step "No local source modifications were detected; recovery is not attempted."
+    }
+    Fail "Cannot start: $($finalIssues -join '; ')"
+}
+
 # --------------------------------------------------------------- opencode
 function Install-OpenCode {
     $version = $script:OpenCodeVersion
@@ -1083,8 +1483,29 @@ if ($updateResult) {
     }
 }
 
+# Local source edits are deliberately kept across updates, but they can break
+# the launcher or the MCP server. Warn about them on every startup and make the
+# recovery path visible before anything is launched.
+$localState = Get-LauncherLocalChanges
+if ($localState -and $localState.Total -gt 0) {
+    $null = Show-LocalModificationWarning $localState
+}
+
 if (-not (Test-Path $script:ServerScript)) {
-    Fail "Missing $script:ServerScript. Keep the scripts folder next to Computer-Use.cmd."
+    Write-Warn "Missing MCP server script: $script:ServerScript"
+    $repairState = Get-LauncherLocalChanges
+    if ($repairState -and $repairState.Total -gt 0) {
+        Write-Warn "Local source modifications detected; attempting recovery before setup..."
+        $earlyRecovery = Invoke-LocalModificationRecovery -Reason "missing MCP server script"
+        if ($earlyRecovery.Status -eq "recovered") {
+            Write-Ok $earlyRecovery.Message
+        } else {
+            Write-Warn $earlyRecovery.Message
+        }
+    }
+    if (-not (Test-Path $script:ServerScript)) {
+        Fail "Missing $script:ServerScript. Keep the scripts folder next to Computer-Use.cmd."
+    }
 }
 if (-not (Test-Path $script:LogDir)) {
     New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
@@ -1282,6 +1703,11 @@ if ($SelfTest) {
     Write-Host ("  Self-test exit code {0}. Nothing was left running." -f $selfExit) -ForegroundColor Cyan
     exit $selfExit
 }
+
+# Validate launcher scripts and the MCP server before opening a session. A
+# failure with local edits present restores the latest working release and
+# keeps the edited files in .runtime\backup\local-modifications\.
+Resolve-LauncherStartupSources
 
 # --------------------------------------------------------------- session token
 $token = [Guid]::NewGuid().ToString("N")

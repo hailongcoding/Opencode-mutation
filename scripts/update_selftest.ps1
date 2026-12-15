@@ -14,6 +14,9 @@
 #   * a release replaces untouched files, keeps edits, writes .new conflicts,
 #     adds new files, restores deleted ones and backs up user collisions
 #   * text hashes ignore CRLF/BOM changes; binary hashes use raw bytes
+#   * local change detection warns on edited/deleted tracked files
+#   * recovery restores the latest release (or cached last.zip) and backs up edits
+#   * standalone recovery script parses and skips a clean tree
 #   * the release zip is flat, self-excluding and checksummed
 #   * the startup countdown accepts any key and skips redirected input
 #   * the agent guide chooses the best route, explores, and covers COM trade-offs
@@ -54,6 +57,24 @@ $warningAst = $ast.Find({
 }, $true)
 if (-not $warningAst) {
     throw "Show-ComputerUseWarning not found in $launcher"
+}
+$definedFunctions = @($ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+}, $true))
+foreach ($helperName in @(
+    "Get-LauncherLocalChanges",
+    "Show-LocalModificationWarning",
+    "Invoke-LocalModificationRecovery",
+    "Test-LauncherStartupSources"
+)) {
+    $helperAst = $definedFunctions |
+        Where-Object { $_.Name -eq $helperName } |
+        Select-Object -First 1
+    if (-not $helperAst) {
+        throw "$helperName not found in $launcher"
+    }
+    Invoke-Expression $helperAst.Extent.Text
 }
 
 function Write-Step { param([string]$Message) Write-Host "  $Message" }
@@ -417,6 +438,124 @@ try {
     $binC = Get-UpdateFingerprint -Path $binPath -RelativePath "blob.bin"
     Check "binary hash is stable" (Test-UpdateEqual $binA $binC)
 
+    # ---- local change detection, backup and exact release restore ----------------
+    $localRoot = Join-Path $base "local-change-test"
+    New-Item -ItemType Directory -Path $localRoot -Force | Out-Null
+    Write-TextFile (Join-Path $localRoot "README.md") "readme v1`n"
+    Write-TextFile (Join-Path $localRoot "scripts\a.ps1") "Write-Host 'a v1'`n"
+    Write-TextFile (Join-Path $localRoot "scripts\deleted.ps1") "Write-Host 'deleted'`n"
+    Write-TextFile (Join-Path $localRoot "scripts\removed.ps1") "Write-Host 'removed'`n"
+    $localManifest = New-UpdateManifest -Root $localRoot -Version "1.0.0" `
+        -Repo "test/repo" -Paths @(
+            "README.md", "scripts/a.ps1", "scripts/deleted.ps1", "scripts/removed.ps1"
+        )
+    # README changes only line endings (not a modification); a.ps1 and
+    # removed.ps1 are edited; deleted.ps1 is removed; notes.txt is user-added.
+    Write-TextFile (Join-Path $localRoot "README.md") "readme v1`r`n"
+    Write-TextFile (Join-Path $localRoot "scripts\a.ps1") "Write-Host 'a local'`n"
+    Write-TextFile (Join-Path $localRoot "scripts\removed.ps1") "Write-Host 'removed local'`n"
+    Remove-Item (Join-Path $localRoot "scripts\deleted.ps1") -Force
+    Write-TextFile (Join-Path $localRoot "notes.txt") "user notes`n"
+
+    $localChanges = Get-UpdateLocalChanges -Root $localRoot -BaselineFiles $localManifest.files
+    $localModified = @($localChanges.Modified)
+    $localMissing = @($localChanges.Missing)
+    Check "local change detection ignores CRLF-only edits" (
+        $localModified -notcontains "README.md"
+    )
+    Check "local change detection finds edited files" (
+        $localModified -contains "scripts/a.ps1" -and
+        $localModified -contains "scripts/removed.ps1" -and
+        $localModified.Count -eq 2
+    ) (($localModified -join ","))
+    Check "local change detection finds deleted tracked files" (
+        $localMissing.Count -eq 1 -and $localMissing[0] -eq "scripts/deleted.ps1"
+    ) (($localMissing -join ","))
+    Check "local change detection ignores user-added files" (
+        $localModified -notcontains "notes.txt" -and
+        $localMissing -notcontains "notes.txt" -and
+        $localChanges.Total -eq 3
+    ) "total=$($localChanges.Total)"
+
+    $localBackupRoot = Join-Path $base "local-backup"
+    $localBackup = Backup-UpdateLocalChanges -Root $localRoot `
+        -BackupRoot $localBackupRoot -Changes $localChanges
+    $backupLeaf = Split-Path -Leaf $localBackup.Path
+    Check "local backup uses a timestamped plain folder" (
+        (Test-Path -LiteralPath $localBackup.Path -PathType Container) -and
+        $backupLeaf -match '^\d{8}-\d{6}(-\d+)?$' -and
+        $localBackup.Path -like (Join-Path $localBackupRoot "local-modifications\*") -and
+        $localBackup.Path -notmatch '\\1\.0\.0\\'
+    ) $localBackup.Path
+    Check "local backup saves edited files with paths" (
+        @($localBackup.Files).Count -eq 2 -and
+        (Test-Path -LiteralPath (Join-Path $localBackup.Path "scripts\a.ps1")) -and
+        ((Get-Content (Join-Path $localBackup.Path "scripts\a.ps1") -Raw).Trim() -eq "Write-Host 'a local'") -and
+        ((Get-Content (Join-Path $localBackup.Path "scripts\removed.ps1") -Raw).Trim() -eq "Write-Host 'removed local'")
+    )
+    Check "local backup leaves originals in place" (
+        (Test-Path -LiteralPath (Join-Path $localRoot "scripts\a.ps1"))
+    )
+
+    $replacementRoot = Join-Path $base "local-replacement"
+    New-Item -ItemType Directory -Path $replacementRoot -Force | Out-Null
+    Write-TextFile (Join-Path $replacementRoot "README.md") "readme v2`n"
+    Write-TextFile (Join-Path $replacementRoot "scripts\a.ps1") "Write-Host 'a v2'`n"
+    Write-TextFile (Join-Path $replacementRoot "scripts\deleted.ps1") "Write-Host 'deleted v2'`n"
+    $replacementManifest = New-UpdateManifest -Root $replacementRoot -Version "2.0.0" `
+        -Repo "test/repo" -Paths @("README.md", "scripts/a.ps1", "scripts/deleted.ps1")
+    $restored = Restore-UpdateReleaseFiles -Root $localRoot -ReleaseRoot $replacementRoot `
+        -NewFiles $replacementManifest.files -PreviousFiles $localManifest.files
+    Check "release restore completes without errors" ($restored.Errors.Count -eq 0) "$($restored.Errors.Count) error(s)"
+    Check "release restore replaces edited files" (
+        ((Get-Content (Join-Path $localRoot "scripts\a.ps1") -Raw).Trim() -eq "Write-Host 'a v2'") -and
+        ((Get-Content (Join-Path $localRoot "README.md") -Raw).Trim() -eq "readme v2")
+    )
+    Check "release restore brings back deleted tracked files" (
+        (Test-Path -LiteralPath (Join-Path $localRoot "scripts\deleted.ps1")) -and
+        ((Get-Content (Join-Path $localRoot "scripts\deleted.ps1") -Raw).Trim() -eq "Write-Host 'deleted v2'")
+    )
+    Check "release restore removes tracked files dropped upstream" (
+        -not (Test-Path -LiteralPath (Join-Path $localRoot "scripts\removed.ps1"))
+    )
+    Check "release restore keeps user-added files" (
+        (Test-Path -LiteralPath (Join-Path $localRoot "notes.txt")) -and
+        ((Get-Content (Join-Path $localRoot "notes.txt") -Raw).Trim() -eq "user notes")
+    )
+
+    # ---- startup source validation ------------------------------------------------
+    $sourceRoot = Join-Path $base "source-check"
+    New-Item -ItemType Directory -Path (Join-Path $sourceRoot "scripts") -Force | Out-Null
+    Write-TextFile (Join-Path $sourceRoot "scripts\Start-ComputerUse.ps1") "function Broken {`n"
+    Write-TextFile (Join-Path $sourceRoot "scripts\update_lib.ps1") "Write-Host 'ok'`n"
+    $savedRoot = $script:Root
+    $savedBaseline = $script:BaselinePath
+    $savedManifest = $script:ManifestPath
+    $savedServer = $script:ServerScript
+    $savedVenvPy = $script:VenvPy
+    $script:Root = $sourceRoot
+    $script:BaselinePath = Join-Path $sourceRoot "missing-installed.json"
+    $script:ManifestPath = Join-Path $sourceRoot "missing-manifest.json"
+    $script:ServerScript = Join-Path $sourceRoot "scripts\missing_server.py"
+    $script:VenvPy = Join-Path $sourceRoot "missing-python.exe"
+    $sourceCheck = Test-LauncherStartupSources
+    $sourceIssueText = @($sourceCheck.Issues) -join "`n"
+    Check "startup check rejects a parse-broken launcher script" (
+        -not $sourceCheck.Ok -and $sourceIssueText -match 'PowerShell parse error.*Start-ComputerUse\.ps1'
+    ) $sourceIssueText
+    Check "startup check rejects a missing MCP server" (
+        $sourceIssueText -match 'Missing MCP server script'
+    )
+    $script:Root = $savedRoot
+    $script:BaselinePath = $savedBaseline
+    $script:ManifestPath = $savedManifest
+    $script:ServerScript = $savedServer
+    $script:VenvPy = $savedVenvPy
+
+    Check "warning helper returns false when clean" (-not (Show-LocalModificationWarning ([pscustomobject]@{
+        Modified = @(); Missing = @(); Total = 0
+    })))
+
     # ---- launcher release path (Update-ReleaseFolder) -------------------------------
     $releaseAst = $ast.Find({
         param($node)
@@ -585,6 +724,156 @@ try {
         $again = Update-ReleaseFolder -PassThru
         Check "release retry is current" ($again.Status -eq "current") $again.Status
 
+        # ---- local modification recovery (latest GitHub release) -------------------
+        $recReleaseSrc = Join-Path $base "recover-release-src"
+        New-Item -ItemType Directory -Path $recReleaseSrc -Force | Out-Null
+        Write-TextFile (Join-Path $recReleaseSrc "README.md") "# recovered readme`n"
+        Write-TextFile (Join-Path $recReleaseSrc "VERSION") "1.2.0`n"
+        Write-TextFile (Join-Path $recReleaseSrc "scripts\computer_use_mcp.py") "print('fixed server')`n"
+        Write-TextFile (Join-Path $recReleaseSrc "scripts\Start-ComputerUse.ps1") "Write-Host 'fixed launcher'`n"
+        Write-TextFile (Join-Path $recReleaseSrc "scripts\kept.ps1") "Write-Host 'new tracked'`n"
+        $recBundle = New-ReleaseBundle -Root $recReleaseSrc -Version "1.2.0" `
+            -Repo "test/repo" -OutputDir (Join-Path $base "recover-assets")
+        $recAssetZip = "https://example.invalid/computer-use-1.2.0.zip"
+        $recAssetSums = "https://example.invalid/SHA256SUMS.recover"
+
+        $recRoot = Join-Path $base "recover-install"
+        New-UpdateLayout $recRoot
+        Write-TextFile (Join-Path $recRoot "README.md") "# old readme`n"
+        Write-TextFile (Join-Path $recRoot "VERSION") "1.0.0`n"
+        Write-TextFile (Join-Path $recRoot "scripts\computer_use_mcp.py") "print('old server')`n"
+        Write-TextFile (Join-Path $recRoot "scripts\Start-ComputerUse.ps1") "Write-Host 'old launcher'`n"
+        Write-TextFile (Join-Path $recRoot "scripts\obsolete.ps1") "Write-Host 'old obsolete'`n"
+        $recBaseline = New-UpdateManifest -Root $recRoot -Version "1.0.0" `
+            -Repo "test/repo" -Paths @(
+                "README.md", "VERSION", "scripts/computer_use_mcp.py",
+                "scripts/Start-ComputerUse.ps1", "scripts/obsolete.ps1"
+            )
+        $recBaselineJson = ($recBaseline | ConvertTo-Json -Depth 8) + "`n"
+        New-Item -ItemType Directory -Force -Path $script:UpdateDir | Out-Null
+        Write-TextFile (Join-Path $recRoot "manifest.json") $recBaselineJson
+        Write-TextFile $script:BaselinePath $recBaselineJson
+        # Local modifications: break server and launcher, edit README/obsolete,
+        # delete VERSION, keep a user-added file.
+        Write-TextFile (Join-Path $recRoot "README.md") "# local readme`n"
+        Write-TextFile (Join-Path $recRoot "scripts\computer_use_mcp.py") "def broken(:`n"
+        Write-TextFile (Join-Path $recRoot "scripts\Start-ComputerUse.ps1") "Write-Host 'broken local'`n"
+        Write-TextFile (Join-Path $recRoot "scripts\obsolete.ps1") "Write-Host 'local obsolete'`n"
+        Remove-Item (Join-Path $recRoot "VERSION") -Force
+        Write-TextFile (Join-Path $recRoot "notes.txt") "my notes`n"
+
+        $script:AssetMap = @{ $recAssetZip = $recBundle.Zip; $recAssetSums = $recBundle.Sums }
+        $script:MockRelease = [pscustomobject]@{
+            status  = "ok"
+            version = "1.2.0"
+            tag     = "v1.2.0"
+            assets  = @{
+                "computer-use-1.2.0.zip" = $recAssetZip
+                "SHA256SUMS"             = $recAssetSums
+            }
+            message = ""
+        }
+        $recLines = New-Object System.Collections.Generic.List[string]
+        $recovery = Invoke-LocalModificationRecovery -Reason "server self-check failed" `
+            -OnLine { param([string]$Line) $recLines.Add($Line) }
+        Check "recovery restores latest release" (
+            $recovery.Status -eq "recovered" -and
+            $recovery.Version -eq "1.2.0" -and
+            $recovery.Source -eq "GitHub release"
+        ) "$($recovery.Status): $($recovery.Message)"
+        Check "recovery restores broken server and launcher" (
+            ((Get-Content (Join-Path $recRoot "scripts\computer_use_mcp.py") -Raw).Trim() -eq "print('fixed server')") -and
+            ((Get-Content (Join-Path $recRoot "scripts\Start-ComputerUse.ps1") -Raw).Trim() -eq "Write-Host 'fixed launcher'") -and
+            ((Get-Content (Join-Path $recRoot "README.md") -Raw).Trim() -eq "# recovered readme")
+        )
+        Check "recovery restores deleted tracked file and adds new upstream file" (
+            ((Get-Content (Join-Path $recRoot "VERSION") -Raw).Trim() -eq "1.2.0") -and
+            (Test-Path -LiteralPath (Join-Path $recRoot "scripts\kept.ps1"))
+        )
+        Check "recovery removes obsolete tracked file after backing it up" (
+            -not (Test-Path -LiteralPath (Join-Path $recRoot "scripts\obsolete.ps1"))
+        )
+        Check "recovery keeps untracked user files" (
+            ((Get-Content (Join-Path $recRoot "notes.txt") -Raw).Trim() -eq "my notes")
+        )
+        $recBackup = [string]$recovery.BackupPath
+        Check "recovery saved edited files in plain backup folder" (
+            $recBackup -and
+            (Test-Path -LiteralPath (Join-Path $recBackup "scripts\computer_use_mcp.py")) -and
+            ((Get-Content (Join-Path $recBackup "scripts\computer_use_mcp.py") -Raw).Trim() -eq "def broken(:") -and
+            ((Get-Content (Join-Path $recBackup "scripts\Start-ComputerUse.ps1") -Raw).Trim() -eq "Write-Host 'broken local'") -and
+            ((Get-Content (Join-Path $recBackup "README.md") -Raw).Trim() -eq "# local readme") -and
+            ((Get-Content (Join-Path $recBackup "scripts\obsolete.ps1") -Raw).Trim() -eq "Write-Host 'local obsolete'") -and
+            $recBackup -like (Join-Path $script:BackupRoot "local-modifications\*") -and
+            $recBackup -notmatch '1\.2\.0'
+        ) $recBackup
+        Check "recovery advanced baseline, manifest and state" (
+            (Read-UpdateManifest $script:BaselinePath).version -eq "1.2.0" -and
+            (Read-UpdateManifest $script:ManifestPath).version -eq "1.2.0" -and
+            ((Get-Content -LiteralPath $script:StatePath -Raw | ConvertFrom-Json).source -eq "recovery")
+        )
+        Check "recovery logged its source" (
+            (($recLines -join "`n") -match 'recovery download computer-use-1\.2\.0\.zip')
+        )
+        $recAgain = Invoke-LocalModificationRecovery
+        Check "recovery is skipped when tree is clean" (
+            $recAgain.Status -eq "skipped" -and $recAgain.BackedUp -eq 0
+        ) $recAgain.Message
+
+        # Offline fallback: GitHub fails, cached last.zip still restores cleanly.
+        $cacheRoot = Join-Path $base "recover-cache"
+        New-UpdateLayout $cacheRoot
+        Write-TextFile (Join-Path $cacheRoot "README.md") "# local cache edit`n"
+        Write-TextFile (Join-Path $cacheRoot "VERSION") "1.0.0`n"
+        Write-TextFile (Join-Path $cacheRoot "scripts\computer_use_mcp.py") "print('local cache server')`n"
+        Write-TextFile (Join-Path $cacheRoot "scripts\Start-ComputerUse.ps1") "Write-Host 'v1'`n"
+        $cacheManifest = New-UpdateManifest -Root $cacheRoot -Version "1.0.0" `
+            -Repo "test/repo" -Paths @(
+                "README.md", "VERSION", "scripts/computer_use_mcp.py",
+                "scripts/Start-ComputerUse.ps1"
+            )
+        New-Item -ItemType Directory -Force -Path $script:UpdateDir | Out-Null
+        Write-TextFile (Join-Path $cacheRoot "manifest.json") (($cacheManifest | ConvertTo-Json -Depth 8) + "`n")
+        Write-TextFile $script:BaselinePath (($cacheManifest | ConvertTo-Json -Depth 8) + "`n")
+        Write-TextFile (Join-Path $cacheRoot "README.md") "# modified cache readme`n"
+        Copy-Item -LiteralPath $recBundle.Zip -Destination (Join-Path $script:UpdateDir "last.zip") -Force
+        $script:MockRelease = [pscustomobject]@{
+            status = "error"; version = ""; tag = ""; assets = @{}; message = "offline"
+        }
+        $cacheRecovery = Invoke-LocalModificationRecovery -Reason "offline test"
+        Check "recovery falls back to cached last.zip offline" (
+            $cacheRecovery.Status -eq "recovered" -and
+            $cacheRecovery.Source -eq "cached last release" -and
+            $cacheRecovery.Version -eq "1.2.0" -and
+            (Test-Path -LiteralPath (Join-Path $cacheRoot "scripts\kept.ps1")) -and
+            ((Get-Content (Join-Path $cacheRoot "scripts\computer_use_mcp.py") -Raw).Trim() -eq "print('fixed server')")
+        ) "$($cacheRecovery.Status): $($cacheRecovery.Message)"
+        Check "offline recovery backed up local edit" (
+            $cacheRecovery.BackupPath -and
+            ((Get-Content (Join-Path $cacheRecovery.BackupPath "README.md") -Raw).Trim() -eq "# modified cache readme")
+        )
+
+        # No release and no cache: fail without touching local files.
+        $noRelRoot = Join-Path $base "recover-none"
+        New-UpdateLayout $noRelRoot
+        Write-TextFile (Join-Path $noRelRoot "README.md") "# local`n"
+        Write-TextFile (Join-Path $noRelRoot "VERSION") "1.0.0`n"
+        $noRelManifest = New-UpdateManifest -Root $noRelRoot -Version "1.0.0" `
+            -Repo "test/repo" -Paths @("README.md", "VERSION")
+        New-Item -ItemType Directory -Force -Path $script:UpdateDir | Out-Null
+        Write-TextFile (Join-Path $noRelRoot "manifest.json") (($noRelManifest | ConvertTo-Json -Depth 8) + "`n")
+        Write-TextFile $script:BaselinePath (($noRelManifest | ConvertTo-Json -Depth 8) + "`n")
+        Write-TextFile (Join-Path $noRelRoot "README.md") "# local edit`n"
+        $script:MockRelease = [pscustomobject]@{
+            status = "error"; version = ""; tag = ""; assets = @{}; message = "offline"
+        }
+        $noRelRecovery = Invoke-LocalModificationRecovery -Reason "no release test"
+        Check "failed recovery leaves local files untouched" (
+            $noRelRecovery.Status -eq "failed" -and $noRelRecovery.Warning -eq $true -and
+            ((Get-Content (Join-Path $noRelRoot "README.md") -Raw).Trim() -eq "# local edit") -and
+            -not (Test-Path -LiteralPath (Join-Path $noRelRoot "scripts"))
+        ) "$($noRelRecovery.Status): $($noRelRecovery.Message)"
+
         # -NoUpdate must not touch the network or the folder.
         $script:noUpdateMode = $true
         $script:MockRelease = [pscustomobject]@{
@@ -644,6 +933,70 @@ try {
         $launcherText -match 'function Close-UpdatePanel' -and
         $launcherText -match 'function Clear-LauncherScreen'
     )
+    Check "launcher warns about local modifications" (
+        $launcherText -match 'Show-LocalModificationWarning' -and
+        $launcherText -match 'Local source modifications detected' -and
+        $launcherText -match 'local-modifications' -and
+        $launcherText -match 'not a separate version'
+    )
+    Check "launcher self-checks startup sources and recovers" (
+        $launcherText -match 'Resolve-LauncherStartupSources' -and
+        $launcherText -match '--self-check' -and
+        $launcherText -match 'Invoke-LocalModificationRecovery' -and
+        $launcherText -match 'exit 90'
+    )
+
+    $recoverScript = Join-Path $PSScriptRoot "Recover-Launcher.ps1"
+    Check "standalone recovery script exists" (Test-Path -LiteralPath $recoverScript)
+    $recoverTokens = $null
+    $recoverErrors = $null
+    if (Test-Path -LiteralPath $recoverScript) {
+        [void][System.Management.Automation.Language.Parser]::ParseFile(
+            $recoverScript, [ref]$recoverTokens, [ref]$recoverErrors
+        )
+    }
+    Check "standalone recovery script parses" (
+        ($null -ne $recoverErrors) -and ($recoverErrors.Count -eq 0)
+    ) $(if ($recoverErrors -and $recoverErrors.Count -gt 0) { $recoverErrors[0].Message } else { "" })
+    $recoverText = if (Test-Path -LiteralPath $recoverScript) {
+        Get-Content -LiteralPath $recoverScript -Raw
+    } else { "" }
+    Check "standalone recovery backs up edits and restores release" (
+        $recoverText -match 'local-modifications' -and
+        $recoverText -match 'not a separate version' -and
+        $recoverText -match 'SHA256SUMS' -and
+        $recoverText -match 'last\.zip' -and
+        $recoverText -notmatch '\.\s*\(Join-Path \$PSScriptRoot "update_lib\.ps1"\)'
+    )
+    $cmdText = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) "Computer-Use.cmd") -Raw
+    Check "cmd wrapper guards launcher syntax and retries after recovery" (
+        $cmdText -match 'Parser\]::ParseFile' -and
+        $cmdText -match 'Recover-Launcher\.ps1' -and
+        $cmdText -match 'errorlevel 89' -and
+        $cmdText -match 'goto run_launcher' -and
+        $cmdText -match 'CU_RETRIED'
+    )
+
+    # Standalone recovery with no local changes must exit 2 without touching
+    # the tree or needing the network.
+    $noModRoot = Join-Path $base "recover-nomod"
+    New-Item -ItemType Directory -Path (Join-Path $noModRoot "scripts") -Force | Out-Null
+    Copy-Item -LiteralPath $recoverScript -Destination (Join-Path $noModRoot "scripts\Recover-Launcher.ps1") -Force
+    Write-TextFile (Join-Path $noModRoot "VERSION") "1.0.0`n"
+    $noModManifest = New-UpdateManifest -Root $noModRoot -Version "1.0.0" `
+        -Repo "test/repo" -Paths @("scripts/Recover-Launcher.ps1", "VERSION")
+    Write-TextFile (Join-Path $noModRoot "manifest.json") (($noModManifest | ConvertTo-Json -Depth 8) + "`n")
+    $noModOut = Join-Path $base "recover-nomod.out.txt"
+    $noModErr = Join-Path $base "recover-nomod.err.txt"
+    $noModProcess = Start-Process powershell -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", "`"$(Join-Path $noModRoot 'scripts\Recover-Launcher.ps1')`""
+    ) -RedirectStandardOutput $noModOut -RedirectStandardError $noModErr -PassThru -Wait
+    $noModText = ""
+    if (Test-Path -LiteralPath $noModOut) { $noModText = Get-Content -LiteralPath $noModOut -Raw }
+    Check "standalone recovery skips clean tree with exit 2" (
+        $noModProcess.ExitCode -eq 2 -and $noModText -match 'No local source modifications'
+    ) "code $($noModProcess.ExitCode): $noModText"
 
     # The interactive countdown is exercised manually; this proves the
     # redirected-input branch stays fast so scripted launches never hang.

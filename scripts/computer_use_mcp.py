@@ -5753,6 +5753,13 @@ def _log_startup() -> None:
 
 
 if __name__ == "__main__":
+    if "--self-check" in sys.argv[1:]:
+        tools = mcp._tool_manager.list_tools()
+        if not tools:
+            sys.stderr.write("[computer-use] self-check failed: no tools registered\n")
+            raise SystemExit(1)
+        sys.stderr.write(f"[computer-use] self-check ok ({len(tools)} tools)\n")
+        raise SystemExit(0)
     _log_startup()
     _start_hotkey()
     sys.stderr.write("[computer-use] MCP server up (session token ok)\n")

@@ -1,6 +1,7 @@
 """Self-test: proves the computer-use MCP server works, without starting OpenCode.
 
 Checks, in order:
+  * the server's --self-check preflight passes
   * every tool is registered and the server instructions point at explore
   * runtime_status / screen_info answer
   * screenshots come back as images
@@ -261,6 +262,25 @@ async def main() -> int:
         "COMPUTER_USE_KNOWLEDGE_DIR": knowledge_dir,
     }
     env["COMPUTER_USE_READ_ONLY"] = "0"
+    preflight_env = {
+        **env,
+        "COMPUTER_USE_PARENT_PID": str(os.getpid()),
+    }
+    try:
+        preflight = subprocess.run(
+            [sys.executable, SERVER, "--self-check"],
+            env=preflight_env, cwd=ROOT,
+            stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        preflight_ok = (
+            preflight.returncode == 0
+            and "self-check ok" in (preflight.stderr or "")
+        )
+        preflight_detail = (preflight.stderr or "").strip().splitlines()[-1:] or [""]
+        record("server startup self-check", preflight_ok, preflight_detail[0][:100])
+    except Exception as error:
+        record("server startup self-check", False, str(error)[:100])
     params = StdioServerParameters(
         command=sys.executable, args=[SERVER], env=env, cwd=ROOT
     )

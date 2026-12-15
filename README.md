@@ -198,6 +198,19 @@ Launcher changes (`Computer-Use.cmd`, `Start-ComputerUse.ps1`) apply on the
 **next** run; MCP server changes apply immediately because the server starts
 after the update.
 
+**Local source modifications.** Edited tracked files are always kept by the
+update rules above, and every launch prints a warning naming the modified or
+missing tracked files. Before opening a session the launcher checks the tracked
+PowerShell scripts for parse errors and runs the MCP server's `--self-check`.
+If startup fails while local edits are present, the launcher downloads the
+latest GitHub release (checking `SHA256SUMS` and the release manifest, with
+`.runtime\update\last.zip` as an offline fallback), restores the tracked tree to
+that working release, and saves your edited files under
+`.runtime\backup\local-modifications\<timestamp>\`. That backup is a plain copy
+of your files, **not** a separate version of the launcher. The warning and
+recovery also cover a syntax-broken `Start-ComputerUse.ps1` or `update_lib.ps1`
+through `Computer-Use.cmd` and `scripts\Recover-Launcher.ps1`.
+
 ```powershell
 .\Computer-Use.cmd -Status        # installed version, locally modified files, newer release?
 .\Computer-Use.cmd -NoUpdate      # skip the GitHub check for this run
@@ -206,7 +219,7 @@ after the update.
 
 `-Status` prints the installed version, the tracked files whose hash differs
 from the baseline, any missing tracked files, and whether a newer release exists.
-It never writes anything.
+It never writes anything and never triggers recovery.
 
 The pinned OpenCode/uv/Python versions are **not** changed by auto-update; only
 this launcher repository's own files move forward.
@@ -456,7 +469,9 @@ background process after detach.
   window titles and coordinates; review it before sharing.
 - Auto-update only fast-forwards a clean checkout. It never discards local
   commits or uncommitted files; use `-NoUpdate` when you want to stay exactly on
-  the current revision.
+  the current revision. Local source edits are preserved and warned about; if
+  they break startup, the latest GitHub release is restored and your edited
+  files are kept under `.runtime\backup\local-modifications\<timestamp>\`.
 - `-ReadOnly` / `--read-only` blocks actions inside the server, but inspection
   still exposes the screen and clipboard. It is a guardrail, not a sandbox.
 - `invoke_element` acts through UI Automation without moving the pointer, but it is
@@ -488,6 +503,8 @@ background process after detach.
 | `BLOCKED: this Computer-Use session is read-only` | Relaunch without `-ReadOnly` / `--read-only` (and clear `COMPUTER_USE_READ_ONLY`) if the session is supposed to act |
 | Every action returns `PAUSED` | Press **Ctrl+Alt+F12** or call `pause(action="off")`; `runtime_status` shows `paused` |
 | Auto-update says it was skipped | A git checkout has local commits, uncommitted edits or untracked files, git is missing, or GitHub is unreachable. Commit/stash your work, or use `-NoUpdate`; local work is never overwritten |
+| Warning: "Local source modifications detected" | Tracked files differ from the installed baseline or shipped manifest. Updates keep them; if they break startup the launcher restores the latest release and saves your copies under `.runtime\backup\local-modifications\<timestamp>\`. Use `-Status` to list them or restore/remove the edits yourself |
+| Launcher or MCP server fails to start after local edits | `Computer-Use.cmd` checks `Start-ComputerUse.ps1`/`update_lib.ps1` syntax; the launcher self-checks `.ps1` files and `computer_use_mcp.py`. With local edits present it restores the latest verified GitHub release (or `.runtime\update\last.zip` offline) and backs up the edited files first |
 | ZIP folder says "no manifest baseline" | The download predates release tracking. Download one current release manually; later launches update automatically |
 | `-Status` lists files you did not edit | Line endings or encoding changed. Text files are compared with CRLF/CR normalized, but other edits (trailing whitespace, BOM changes) still count as local |
 | `file_dialog` fills the box but the dialog stays open | Pass `window=<exact title>`; the tool prefers the default button (automation id 1) over the split-button drop-down, and reports the method it used |
@@ -518,21 +535,22 @@ Computer-Use.cmd              <- double-click this (session-only launcher)
 VERSION                       <- installed launcher version
 manifest.json                 <- shipped SHA-256 fingerprints used by ZIP updates
 scripts\Start-ComputerUse.ps1 <- bootstrap: auto-update, portable tools, runtime, token, launch
-scripts\update_lib.ps1        <- hashing, manifest, diff and apply helpers
+scripts\update_lib.ps1        <- hashing, manifest, local-change backup, diff and apply helpers
+scripts\Recover-Launcher.ps1  <- self-contained recovery when local edits break startup/parsing
 scripts\New-Release.ps1       <- maintainer release builder (zip + SHA256SUMS)
 scripts\computer_use_mcp.py   <- the computer-use MCP server (46 tools)
 scripts\computer-use.instructions.md <- agent guide injected into every session
 scripts\selftest.py           <- -SelfTest implementation
 scripts\scratch_editor.py     <- throwaway Tk window the self-test types into
 scripts\scratch_uia.ps1       <- throwaway WinForms window with stable UIA controls
-scripts\update_selftest.ps1   <- offline tests: auto-update, release updater, countdown, agent guide
+scripts\update_selftest.ps1   <- offline tests: auto-update, release updater, local edit recovery, countdown, agent guide
 vendor\opencode\opencode.exe  <- portable OpenCode (compiled binary, embedded Bun)
 vendor\uv\uv.exe              <- portable uv (fetches Python/packages unless bundled)
 .runtime\tools                <- private Python + downloaded tool/uv cache
 .runtime\venv                 <- isolated venv (native MCP dependencies)
 .runtime\logs                 <- session log + per-call audit log
 .runtime\update               <- installed baseline, update state, last downloaded zip
-.runtime\backup               <- pre-update copies of files you had added
+.runtime\backup               <- pre-update copies; local-modifications\<timestamp>\ holds edits saved before recovery
 ```
 
 The vendored OpenCode binary is MIT-licensed and unmodified; version pins are the

@@ -234,6 +234,123 @@ function Get-UpdateFileMap {
     return $map
 }
 
+function Get-UpdateLocalChanges {
+    param(
+        [string]$Root,
+        [object]$BaselineFiles
+    )
+    $baseline = Get-UpdateFileMap $BaselineFiles
+    $modified = New-Object System.Collections.ArrayList
+    $missing = New-Object System.Collections.ArrayList
+    foreach ($rel in ($baseline.Keys | Sort-Object)) {
+        $p = $rel -replace '\\', '/'
+        $full = Join-Path $Root ($p -replace '/', [IO.Path]::DirectorySeparatorChar)
+        $fp = Get-UpdateFingerprint -Path $full -RelativePath $p
+        if (-not $fp) {
+            [void]$missing.Add($p)
+        } elseif (-not (Test-UpdateEqual $fp $baseline[$p])) {
+            [void]$modified.Add($p)
+        }
+    }
+    return [pscustomobject]@{
+        Modified = @($modified.ToArray())
+        Missing  = @($missing.ToArray())
+        Total    = $modified.Count + $missing.Count
+    }
+}
+
+# Save the user's edited files outside the release tree. This is a plain
+# timestamped backup, not a version of the launcher and not a new release.
+function Backup-UpdateLocalChanges {
+    param(
+        [string]$Root,
+        [string]$BackupRoot,
+        [object]$Changes
+    )
+    $modified = @()
+    if ($Changes -and $Changes.Modified) { $modified = @($Changes.Modified) }
+    if ($modified.Count -eq 0) {
+        return [pscustomobject]@{ Path = ""; Files = @() }
+    }
+
+    $base = Join-Path $BackupRoot "local-modifications"
+    $stamp = [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss")
+    $dir = Join-Path $base $stamp
+    $suffix = 1
+    while (Test-Path -LiteralPath $dir) {
+        $dir = Join-Path $base ("$stamp-" + $suffix)
+        $suffix++
+    }
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+    $files = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $modified) {
+        $p = ([string]$rel) -replace '\\', '/'
+        $src = Join-Path $Root ($p -replace '/', [IO.Path]::DirectorySeparatorChar)
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+        Backup-UpdateTreeFile -Source $src -BackupRoot $dir -RelativePath $p
+        $files.Add($p)
+    }
+    return [pscustomobject]@{
+        Path  = $dir
+        Files = @($files.ToArray())
+    }
+}
+
+# Make the tracked tree match one verified release exactly. Untracked user
+# files are never touched; files removed upstream are removed only after the
+# caller has backed up any local edits.
+function Restore-UpdateReleaseFiles {
+    param(
+        [string]$Root,
+        [string]$ReleaseRoot,
+        [object]$NewFiles,
+        [object]$PreviousFiles
+    )
+    $new = Get-UpdateFileMap $NewFiles
+    $previous = Get-UpdateFileMap $PreviousFiles
+    $result = [pscustomobject]@{
+        Restored  = 0
+        Removed   = 0
+        Unchanged = 0
+        Errors    = @()
+    }
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    foreach ($rel in ($new.Keys | Sort-Object)) {
+        $p = $rel -replace '\\', '/'
+        $src = Join-Path $ReleaseRoot ($p -replace '/', [IO.Path]::DirectorySeparatorChar)
+        $dst = Join-Path $Root ($p -replace '/', [IO.Path]::DirectorySeparatorChar)
+        try {
+            $local = Get-UpdateFingerprint -Path $dst -RelativePath $p
+            if (Test-UpdateEqual $local $new[$p]) {
+                $result.Unchanged++
+                continue
+            }
+            Copy-UpdateTreeFile -Source $src -Destination $dst
+            $result.Restored++
+        } catch {
+            $errors.Add("restore $($p): $($_.Exception.Message)")
+        }
+    }
+
+    foreach ($rel in ($previous.Keys | Sort-Object)) {
+        $p = $rel -replace '\\', '/'
+        if ($new.ContainsKey($p)) { continue }
+        $dst = Join-Path $Root ($p -replace '/', [IO.Path]::DirectorySeparatorChar)
+        if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { continue }
+        try {
+            Remove-Item -LiteralPath $dst -Force -ErrorAction Stop
+            $result.Removed++
+        } catch {
+            $errors.Add("remove $($p): $($_.Exception.Message)")
+        }
+    }
+
+    $result.Errors = $errors.ToArray()
+    return $result
+}
+
 # --------------------------------------------------------------------------- plan
 function Get-UpdatePlan {
     param(
