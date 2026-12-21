@@ -318,6 +318,17 @@ uv-managed Python 3.12** into `.runtime\tools\python` (~21 MB), builds
 - `mcp` (server SDK), `pyautogui`, `pillow`, `pywinauto` — the native GUI and UI
   Automation stack.
 
+**No system-wide VC++ redistributable is required either.** `pywin32`'s
+`win32ui.pyd` depends on `mfc140u.dll` and the Visual C++ runtime, which a fresh
+Windows installation often lacks (the import check then fails with
+`DLL load failed while importing win32ui`). When the launcher sees a DLL load
+failure, it downloads Microsoft's official `vc_redist.x64.exe` once, verifies
+its Microsoft signature, extracts the x64 MFC/CRT DLLs into
+`.runtime\tools\vcredist\x64`, and copies them next to the private Python inside
+`.runtime\`. Nothing is installed system-wide, no admin rights are needed, and
+the DLLs stay with this folder. Only this per-folder provisioning step is extra
+(~25 MB, one time); if Windows already has the VC++ runtime, it is skipped.
+
 No model API key is installed or required. The first run therefore needs internet
 for Python and packages, and OpenCode needs internet for models anyway. Later runs
 reuse the runtime and start quickly.
@@ -494,6 +505,7 @@ background process after detach.
 | --- | --- |
 | First run cannot download OpenCode/uv | Corporate proxy or restricted network. Run `-PrepareVendor` on a connected machine and copy the folder, or drop `opencode.exe`/`uv.exe` into `vendor\opencode\` and `vendor\uv\` |
 | `checksum mismatch` | A proxy or antivirus modified the download. Retry the launcher; if it repeats, check the proxy/antivirus |
+| `ImportError: DLL load failed while importing win32ui` (missing `mfc140u.dll` / VC++ runtime) | The launcher fixes this automatically: it extracts the official Microsoft VC++ x64 MFC/CRT DLLs into `.runtime\tools\vcredist\x64` and copies them next to the private Python — no admin rights, no system-wide install. Make sure the first run can reach `aka.ms` (for `vc_redist.x64.exe`) and that antivirus has not blocked `.runtime\`; the error printout now includes the final `ImportError` line if it still fails |
 | OpenCode starts but shows `0 MCP` | Give it a few seconds; if it stays 0, check `.runtime\logs\sessions.log` and the OpenCode log (`~/.local/share/opencode/log/opencode.log`) |
 | No `computer` tools in the session | Exit OpenCode fully, relaunch via `Computer-Use.cmd` (not `opencode` directly) |
 | Paired app shows no `computer` tools | In the paired app, open the **same folder** the launcher printed. Runtime MCP entries are location-scoped, so another project has no tools |
@@ -546,7 +558,7 @@ scripts\scratch_uia.ps1       <- throwaway WinForms window with stable UIA contr
 scripts\update_selftest.ps1   <- offline tests: auto-update, release updater, local edit recovery, countdown, agent guide
 vendor\opencode\opencode.exe  <- portable OpenCode (compiled binary, embedded Bun)
 vendor\uv\uv.exe              <- portable uv (fetches Python/packages unless bundled)
-.runtime\tools                <- private Python + downloaded tool/uv cache
+.runtime\tools                <- private Python, downloaded tool/uv cache, vcredist\x64 (private VC++ DLLs)
 .runtime\venv                 <- isolated venv (native MCP dependencies)
 .runtime\logs                 <- session log + per-call audit log
 .runtime\update               <- installed baseline, update state, last downloaded zip

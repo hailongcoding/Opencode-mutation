@@ -10,7 +10,11 @@
       1. Finds OpenCode (vendor\ -> .runtime\tools\ -> PATH) or downloads the
          official Windows binary once.
       2. Finds uv the same way, then uses it to build .runtime\venv and install
-         the native MCP dependencies.
+         the native MCP dependencies. If a fresh Windows install lacks the
+         Microsoft VC++ runtime DLLs (MFC/CRT) that pywin32 needs, the launcher
+         extracts them from Microsoft's official vc_redist.x64.exe into
+         .runtime\tools\vcredist\x64 and copies them next to the private
+         Python. Nothing is installed system-wide and no admin rights are used.
       3. Starts the local computer-use MCP server as a child of OpenCode and
          injects it through OPENCODE_CONFIG_CONTENT for this process only. It
          also injects scripts\computer-use.instructions.md, so the model picks
@@ -1572,6 +1576,324 @@ if ($PrepareVendor) {
     exit 0
 }
 
+# ----------------------------------------------------------- private VC++ runtime
+# pywin32's win32ui.pyd links against mfc140u.dll (MFC) from the Microsoft
+# Visual C++ 2015-2022 x64 Redistributable, and the CRT DLLs it depends on. A
+# fresh Windows installation often has no VC++ redistributable at all, so
+# `import pywinauto` fails with "DLL load failed while importing win32ui".
+#
+# Instead of installing anything system-wide (which needs admin rights and
+# breaks the "everything lives in .runtime" promise), the launcher extracts the
+# needed x64 runtime DLLs from Microsoft's official vc_redist.x64.exe bundle
+# into .runtime\tools\vcredist\x64 and copies them next to the private Python,
+# where the Windows loader picks them up for this folder's venv only.
+$script:VcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+$script:VcRuntimeDlls = @(
+    "concrt140.dll",
+    "mfc140.dll", "mfc140enu.dll", "mfc140u.dll", "mfcm140.dll", "mfcm140u.dll",
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll"
+)
+$script:VcRuntimeRepairAttempted = $false
+
+function Find-BundleCabinet {
+    # A WiX Burn bundle (vc_redist.x64.exe) carries its payloads in a CAB (and a
+    # small UX CAB) appended to the executable. Return the largest valid "MSCF"
+    # cabinet header in the bytes, or $null when there is none.
+    param([byte[]]$Bytes)
+    if (-not $Bytes -or $Bytes.Length -lt 36) { return $null }
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
+    $bestOffset = [int64]-1
+    $bestSize = [int64]0
+    $index = $text.IndexOf("MSCF", [StringComparison]::Ordinal)
+    while ($index -ge 0 -and $index -le $Bytes.Length - 36) {
+        $reserved1 = [BitConverter]::ToUInt32($Bytes, $index + 4)
+        $size = [int64][BitConverter]::ToUInt32($Bytes, $index + 8)
+        $reserved2 = [BitConverter]::ToUInt32($Bytes, $index + 12)
+        $coffFiles = [BitConverter]::ToUInt32($Bytes, $index + 16)
+        $reserved3 = [BitConverter]::ToUInt32($Bytes, $index + 20)
+        $versionMinor = $Bytes[$index + 24]
+        $versionMajor = $Bytes[$index + 25]
+        if ($reserved1 -eq 0 -and $reserved2 -eq 0 -and $reserved3 -eq 0 -and
+            $coffFiles -ge 36 -and $coffFiles -lt $size -and
+            $versionMajor -eq 1 -and $versionMinor -eq 3 -and $size -ge 36 -and
+            ($index + $size) -le $Bytes.Length) {
+            if ($size -gt $bestSize) {
+                $bestSize = $size
+                $bestOffset = [int64]$index
+            }
+        }
+        if ($index + 1 -ge $text.Length) { break }
+        $index = $text.IndexOf("MSCF", $index + 1, [StringComparison]::Ordinal)
+    }
+    if ($bestOffset -lt 0) { return $null }
+    return [pscustomobject]@{ Offset = $bestOffset; Size = $bestSize }
+}
+
+function Expand-CabinetFile {
+    # Wrap Windows' built-in expand.exe. With -List it returns the entry names
+    # reported by "expand -D"; otherwise it extracts the cabinet to Destination.
+    param([string]$Cabinet, [string]$Destination = "", [switch]$List)
+    $expand = Join-Path $env:WINDIR "System32\expand.exe"
+    if (-not (Test-Path -LiteralPath $expand -PathType Leaf)) {
+        $command = Get-Command expand.exe -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $command) { throw "expand.exe was not found; cannot unpack the VC++ runtime bundle." }
+        $expand = $command.Source
+    }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($List) {
+            $output = & $expand "-D" $Cabinet 2>&1
+        } else {
+            if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
+                New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+            }
+            $output = & $expand "-F:*" $Cabinet $Destination 2>&1
+        }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) { throw "expand.exe failed ($code) for $Cabinet" }
+    return @($output | ForEach-Object { [string]$_ })
+}
+
+function Test-MicrosoftSignedFile {
+    # True only for files with a valid Authenticode signature whose signer
+    # organization is Microsoft Corporation.
+    param([string]$Path)
+    try {
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        if ($signature.Status -ne "Valid") { return $false }
+        if (-not $signature.SignerCertificate) { return $false }
+        return ($signature.SignerCertificate.Subject -match 'O=Microsoft Corporation')
+    } catch {
+        return $false
+    }
+}
+
+function Expand-VcRedistBundle {
+    # Extract the x64 MFC/CRT DLLs from the downloaded vc_redist.x64.exe bundle
+    # into Destination. The bundle and every extracted DLL must be validly
+    # signed by Microsoft. Returns the list of extracted DLL names.
+    param(
+        [string]$BundlePath,
+        [string]$Destination,
+        [string[]]$DllNames
+    )
+    if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf)) {
+        throw "VC++ redistributable bundle not found: $BundlePath"
+    }
+    if (-not (Test-MicrosoftSignedFile $BundlePath)) {
+        throw "The downloaded vc_redist.x64.exe is not validly signed by Microsoft."
+    }
+    $bytes = [IO.File]::ReadAllBytes($BundlePath)
+    $cab = Find-BundleCabinet -Bytes $bytes
+    if (-not $cab) { throw "Could not find the payload cabinet inside vc_redist.x64.exe." }
+
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("cu-vcredist-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        New-Item -ItemType Directory -Force -Path $work | Out-Null
+        $outer = Join-Path $work "bundle.cab"
+        $stream = [IO.File]::Create($outer)
+        try {
+            $stream.Write($bytes, [int]$cab.Offset, [int]$cab.Size)
+        } finally {
+            $stream.Dispose()
+        }
+        $bytes = $null
+        $outerDir = Join-Path $work "outer"
+        [void](Expand-CabinetFile -Cabinet $outer -Destination $outerDir)
+
+        $wanted = @{}
+        foreach ($name in $DllNames) { $wanted[$name.ToLowerInvariant()] = $true }
+        if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+        }
+        $extracted = New-Object System.Collections.Generic.List[string]
+        $slot = 0
+        foreach ($payload in @(Get-ChildItem -LiteralPath $outerDir -File)) {
+            # The outer cabinet holds nested payload cabinets; the amd64 DLLs
+            # live in a couple of them, named <dll>_amd64.
+            $head = New-Object byte[] 4
+            $reader = [IO.File]::OpenRead($payload.FullName)
+            try { [void]$reader.Read($head, 0, 4) } finally { $reader.Dispose() }
+            if (-not ($head[0] -eq 0x4D -and $head[1] -eq 0x53 -and
+                      $head[2] -eq 0x43 -and $head[3] -eq 0x46)) { continue }
+            $listing = Expand-CabinetFile -Cabinet $payload.FullName -List
+            $entries = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $listing) {
+                if ($line -match ':\s+(\S+)\s*$') {
+                    $entry = $Matches[1]
+                    if ($entry -match '^(?<dll>.+\.dll)_amd64$' -and
+                        $wanted.ContainsKey($Matches['dll'].ToLowerInvariant())) {
+                        $entries.Add($entry)
+                    }
+                }
+            }
+            if ($entries.Count -eq 0) { continue }
+            $slot++
+            $sub = Join-Path $work ("payload" + $slot)
+            [void](Expand-CabinetFile -Cabinet $payload.FullName -Destination $sub)
+            foreach ($entry in $entries) {
+                $file = Get-ChildItem -LiteralPath $sub -File |
+                    Where-Object { $_.Name -ieq $entry } |
+                    Select-Object -First 1
+                if (-not $file) { continue }
+                if (-not (Test-MicrosoftSignedFile $file.FullName)) {
+                    throw "Extracted $entry is not validly signed by Microsoft."
+                }
+                $dll = $entry -replace '_amd64$', ''
+                $dest = Join-Path $Destination $dll
+                Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+                Unblock-File -LiteralPath $dest -ErrorAction SilentlyContinue
+                if (-not $extracted.Contains($dll)) { $extracted.Add($dll) }
+            }
+        }
+        $missing = @($DllNames | Where-Object { -not $extracted.Contains($_) })
+        if ($missing.Count -gt 0) {
+            throw "vc_redist.x64.exe did not provide: $($missing -join ', ')"
+        }
+        return @($extracted.ToArray())
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-LocalVcRuntimeTargets {
+    # Folders inside .runtime where the private VC++ DLLs can live:
+    #   * a uv-managed Python under .runtime\tools\python (next to python.exe,
+    #     which is always on the Windows DLL search path), or
+    #   * when the venv falls back to a system Python, pywin32's own DLL folder
+    #     inside the venv (pywin32_system32, else pythonwin). A system Python
+    #     installation is never modified.
+    param([string]$ToolsDir, [string]$Venv)
+    $targets = New-Object System.Collections.Generic.List[string]
+    $toolsFull = [IO.Path]::GetFullPath($ToolsDir).TrimEnd('\') + '\'
+    $homeDir = ""
+    $venvConfig = Join-Path $Venv "pyvenv.cfg"
+    if (Test-Path -LiteralPath $venvConfig -PathType Leaf) {
+        foreach ($line in @(Get-Content -LiteralPath $venvConfig -ErrorAction SilentlyContinue)) {
+            if ([string]$line -match '^\s*home\s*=\s*(.+?)\s*$') { $homeDir = $Matches[1] }
+        }
+    }
+    if ($homeDir -and (Test-Path -LiteralPath $homeDir -PathType Container)) {
+        $homeFull = [IO.Path]::GetFullPath($homeDir)
+        if ($homeFull.StartsWith($toolsFull, [StringComparison]::OrdinalIgnoreCase)) {
+            $targets.Add($homeFull)
+        }
+    }
+    if ($targets.Count -eq 0) {
+        $site = Join-Path $Venv "Lib\site-packages"
+        $pywin32 = Join-Path $site "pywin32_system32"
+        $pythonwin = Join-Path $site "pythonwin"
+        if (Test-Path -LiteralPath $pywin32 -PathType Container) {
+            $targets.Add($pywin32)
+        } elseif (Test-Path -LiteralPath $pythonwin -PathType Container) {
+            $targets.Add($pythonwin)
+        }
+    }
+    return @($targets.ToArray())
+}
+
+function Install-LocalVcRuntime {
+    # Download Microsoft's vc_redist.x64.exe once, cache the extracted x64
+    # runtime DLLs in .runtime\tools\vcredist\x64, and copy them into the
+    # private Python/venv folders. No system-wide install, no admin rights.
+    param(
+        [string]$ToolsDir,
+        [string]$Venv,
+        [string]$Url = $script:VcRedistUrl,
+        [string[]]$DllNames = $script:VcRuntimeDlls
+    )
+    $cache = Join-Path $ToolsDir "vcredist\x64"
+    $missing = @($DllNames | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $cache $_) -PathType Leaf)
+    })
+    $downloaded = $false
+    if ($missing.Count -gt 0) {
+        Write-Step "Downloading Microsoft's VC++ 2015-2022 x64 runtime bundle (~25 MB, one time)..."
+        $bundle = Join-Path $ToolsDir "downloads\vc_redist.x64.exe"
+        [void](Save-Download -Url $Url -Destination $bundle)
+        $downloaded = $true
+        try {
+            [void](Expand-VcRedistBundle -BundlePath $bundle -Destination $cache -DllNames $DllNames)
+        } finally {
+            Remove-Item -LiteralPath $bundle -Force -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($name in $DllNames) {
+        $source = Join-Path $cache $name
+        if (-not (Test-MicrosoftSignedFile $source)) {
+            throw "Cached $name is not validly signed by Microsoft."
+        }
+    }
+    $targets = @(Get-LocalVcRuntimeTargets -ToolsDir $ToolsDir -Venv $Venv)
+    if ($targets.Count -eq 0) {
+        throw "Could not locate the private Python or venv DLL folder inside .runtime."
+    }
+    foreach ($target in $targets) {
+        foreach ($name in $DllNames) {
+            Copy-Item -LiteralPath (Join-Path $cache $name) `
+                -Destination (Join-Path $target $name) -Force
+        }
+    }
+    return [pscustomobject]@{
+        Status     = "provisioned"
+        Downloaded = $downloaded
+        Cache      = $cache
+        Targets    = $targets
+        DllCount   = $DllNames.Count
+    }
+}
+
+function Test-RuntimeDllError {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return [bool]($Text -match 'DLL load failed|specified module could not be found|WinError 126')
+}
+
+function Format-RuntimeErrorLines {
+    # Keep both ends of a long Python traceback so the final ImportError line
+    # (the one that names the missing module or DLL) is never cut off.
+    param([string]$Text, [int]$MaxLines = 24)
+    $lines = @()
+    if ($Text) {
+        $lines = @($Text -split "\r?\n" |
+            ForEach-Object { $_.TrimEnd() } |
+            Where-Object { $_ -ne "" })
+    }
+    if ($lines.Count -le $MaxLines) { return $lines }
+    $head = [int][Math]::Floor($MaxLines / 3)
+    $tail = $MaxLines - $head - 1
+    return @($lines[0..($head - 1)] + @("...") + $lines[($lines.Count - $tail)..($lines.Count - 1)])
+}
+
+function Repair-LocalVcRuntime {
+    # Called after a failed runtime import check. When the failure is a DLL load
+    # error, provision the official Microsoft VC++ x64 runtime inside .runtime
+    # and retry the import check. Runs at most once per launcher start.
+    if ($script:VcRuntimeRepairAttempted) { return $false }
+    if (-not (Test-RuntimeDllError $script:RuntimeImportError)) { return $false }
+    $script:VcRuntimeRepairAttempted = $true
+    Write-Warn "Missing Microsoft VC++ runtime DLLs detected; provisioning them inside .runtime (no system install, no admin)."
+    try {
+        $result = Install-LocalVcRuntime -ToolsDir $script:Tools -Venv $script:Venv -Url $script:VcRedistUrl
+    } catch {
+        Write-Warn "Could not provision the private VC++ runtime: $($_.Exception.Message)"
+        return $false
+    }
+    if (Test-Runtime) {
+        Write-Ok ("Private VC++ runtime ready ({0} DLLs cached in .runtime\tools\vcredist\x64 and copied into the isolated runtime)." -f $result.DllCount)
+        return $true
+    }
+    Write-Warn "The private VC++ runtime was provisioned, but the import check still failed."
+    return $false
+}
+
 # ------------------------------------------------------------------ venv setup
 if ($Reinstall -and (Test-Path $script:Venv)) {
     Write-Step "Removing old runtime (requested -Reinstall)..."
@@ -1647,12 +1969,13 @@ function Test-Runtime {
 function Show-RuntimeError {
     if (-not $script:RuntimeImportError) { return }
     Write-Host "  The import check reported:" -ForegroundColor DarkYellow
-    $script:RuntimeImportError -split "\r?\n" | Select-Object -First 12 | ForEach-Object {
-        Write-Host ("    " + $_) -ForegroundColor DarkGray
+    foreach ($line in (Format-RuntimeErrorLines -Text $script:RuntimeImportError)) {
+        Write-Host ("    " + $line) -ForegroundColor DarkGray
     }
-    if ($script:RuntimeImportError -match "DLL load failed|specified module could not be found") {
-        Write-Warn "This usually means the Microsoft Visual C++ 2015-2022 x64 runtime is missing, or Windows blocked a DLL."
-        Write-Step "Install the VC++ redistributable (or unblock the folder) and run Computer-Use.cmd again."
+    if (Test-RuntimeDllError $script:RuntimeImportError) {
+        Write-Warn "A required Microsoft VC++ runtime DLL (MFC/CRT) could not be loaded, or Windows blocked a DLL."
+        Write-Step "The launcher stores the official VC++ 2015-2022 x64 runtime DLLs inside .runtime (no system install, no admin)."
+        Write-Step "If this persists, unblock the folder or install the VC++ redistributable manually and run Computer-Use.cmd again."
     }
 }
 
@@ -1671,21 +1994,29 @@ if (-not $runtimeUsable) {
     New-Runtime
     Install-Packages -Packages $runtimePackages -Label "Installing MCP server dependencies..."
     if (-not (Test-Runtime)) {
-        Show-RuntimeError
-        Fail "The isolated runtime cannot import mcp/pyautogui/Pillow/pywinauto."
+        if (-not (Repair-LocalVcRuntime)) {
+            Show-RuntimeError
+            Fail "The isolated runtime cannot import mcp/pyautogui/Pillow/pywinauto."
+        }
     }
 } elseif (-not (Test-Runtime)) {
-    Write-Warn "Runtime is incomplete; repairing base dependencies."
-    Show-RuntimeError
-    Install-Packages -Packages $runtimePackages -Label "Force-reinstalling MCP server dependencies..." -Reinstall
-    if (-not (Test-Runtime)) {
-        Write-Warn "The repair did not fix the imports; rebuilding the isolated runtime from scratch."
-        Remove-Item -Recurse -Force $script:Venv
-        New-Runtime
-        Install-Packages -Packages $runtimePackages -Label "Installing MCP server dependencies into the fresh runtime..." -Reinstall
+    if (-not (Repair-LocalVcRuntime)) {
+        Write-Warn "Runtime is incomplete; repairing base dependencies."
+        Show-RuntimeError
+        Install-Packages -Packages $runtimePackages -Label "Force-reinstalling MCP server dependencies..." -Reinstall
         if (-not (Test-Runtime)) {
-            Show-RuntimeError
-            Fail "The isolated runtime still cannot import mcp/pyautogui/Pillow/pywinauto after a clean rebuild."
+            if (-not (Repair-LocalVcRuntime)) {
+                Write-Warn "The repair did not fix the imports; rebuilding the isolated runtime from scratch."
+                Remove-Item -Recurse -Force $script:Venv
+                New-Runtime
+                Install-Packages -Packages $runtimePackages -Label "Installing MCP server dependencies into the fresh runtime..." -Reinstall
+                if (-not (Test-Runtime)) {
+                    if (-not (Repair-LocalVcRuntime)) {
+                        Show-RuntimeError
+                        Fail "The isolated runtime still cannot import mcp/pyautogui/Pillow/pywinauto after a clean rebuild."
+                    }
+                }
+            }
         }
     }
 }

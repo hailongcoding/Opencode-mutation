@@ -66,7 +66,15 @@ foreach ($helperName in @(
     "Get-LauncherLocalChanges",
     "Show-LocalModificationWarning",
     "Invoke-LocalModificationRecovery",
-    "Test-LauncherStartupSources"
+    "Test-LauncherStartupSources",
+    "Find-BundleCabinet",
+    "Expand-CabinetFile",
+    "Test-MicrosoftSignedFile",
+    "Expand-VcRedistBundle",
+    "Get-LocalVcRuntimeTargets",
+    "Install-LocalVcRuntime",
+    "Test-RuntimeDllError",
+    "Format-RuntimeErrorLines"
 )) {
     $helperAst = $definedFunctions |
         Where-Object { $_.Name -eq $helperName } |
@@ -1041,6 +1049,86 @@ try {
         999
     }
     Check "countdown skip is immediate" ($elapsedSeconds -lt 2) ("{0:N2}s" -f $elapsedSeconds)
+
+    # Private VC++ runtime provisioning: no system-wide install, no admin.
+    Check "launcher provisions the private VC++ runtime in .runtime" (
+        $launcherText -match 'function Install-LocalVcRuntime' -and
+        $launcherText -match 'function Expand-VcRedistBundle' -and
+        $launcherText -match 'function Repair-LocalVcRuntime' -and
+        $launcherText -match 'vcredist\\x64' -and
+        $launcherText -match 'no system install' -and
+        $launcherText -match 'Test-MicrosoftSignedFile'
+    )
+
+    $cabBytes = New-Object byte[] 2000
+    $cabSig = [byte[]](0x4D, 0x53, 0x43, 0x46)
+    foreach ($spec in @(@(100, 200), @(300, 900), @(1400, 5000))) {
+        $off = [int]$spec[0]
+        $len = [int]$spec[1]
+        [Array]::Copy($cabSig, 0, $cabBytes, $off, 4)
+        [BitConverter]::GetBytes([uint32]$len).CopyTo($cabBytes, $off + 8)
+        [BitConverter]::GetBytes([uint32]44).CopyTo($cabBytes, $off + 16)
+        $cabBytes[$off + 24] = 3
+        $cabBytes[$off + 25] = 1
+    }
+    $foundCab = Find-BundleCabinet -Bytes $cabBytes
+    Check "bundle cabinet finder picks the largest valid cabinet" (
+        $foundCab -and $foundCab.Offset -eq 300 -and $foundCab.Size -eq 900
+    ) $(if ($foundCab) { "offset=$($foundCab.Offset) size=$($foundCab.Size)" } else { "none" })
+    $truncatedBytes = [byte[]]$cabBytes[0..1100]
+    $truncatedCab = Find-BundleCabinet -Bytes $truncatedBytes
+    Check "bundle cabinet finder ignores missing or truncated cabinets" (
+        ($null -eq (Find-BundleCabinet -Bytes (New-Object byte[] 400))) -and
+        $truncatedCab -and $truncatedCab.Offset -eq 100 -and $truncatedCab.Size -eq 200
+    ) $(if ($truncatedCab) { "offset=$($truncatedCab.Offset) size=$($truncatedCab.Size)" } else { "none" })
+
+    $signedProbe = Join-Path $env:WINDIR "System32\expand.exe"
+    $unsignedProbe = Join-Path $base "unsigned-probe.txt"
+    Set-Content -Path $unsignedProbe -Value "not signed" -Encoding ascii
+    Check "Microsoft signature check accepts an official binary" (Test-MicrosoftSignedFile $signedProbe)
+    Check "Microsoft signature check rejects an unsigned file" (-not (Test-MicrosoftSignedFile $unsignedProbe))
+
+    $vcRoot = Join-Path $base "vc-runtime"
+    $vcTools = Join-Path $vcRoot "tools"
+    $vcHome = Join-Path $vcTools "python\cpython-3.12.13-windows-x86_64-none"
+    $vcVenv = Join-Path $vcRoot "venv"
+    New-Item -ItemType Directory -Force -Path $vcHome, $vcVenv | Out-Null
+    Write-TextFile (Join-Path $vcVenv "pyvenv.cfg") "home = $vcHome`nversion_info = 3.12`n"
+    $managedTargets = @(Get-LocalVcRuntimeTargets -ToolsDir $vcTools -Venv $vcVenv)
+    Check "managed Python home is the VC++ DLL target" (
+        $managedTargets.Count -eq 1 -and
+        $managedTargets[0] -ieq [IO.Path]::GetFullPath($vcHome)
+    ) ($managedTargets -join ";")
+    $sysPy = Join-Path $vcRoot "syspython"
+    $sysVenv = Join-Path $vcRoot "venv-system"
+    $pywin32Dlls = Join-Path $sysVenv "Lib\site-packages\pywin32_system32"
+    $pythonwinDir = Join-Path $sysVenv "Lib\site-packages\pythonwin"
+    New-Item -ItemType Directory -Force -Path $sysPy, $pywin32Dlls, $pythonwinDir | Out-Null
+    Write-TextFile (Join-Path $sysVenv "pyvenv.cfg") "home = $sysPy`n"
+    $fallbackTargets = @(Get-LocalVcRuntimeTargets -ToolsDir $vcTools -Venv $sysVenv)
+    Check "system Python fallback targets venv pywin32_system32" (
+        $fallbackTargets.Count -eq 1 -and
+        $fallbackTargets[0] -ieq $pywin32Dlls
+    ) ($fallbackTargets -join ";")
+    Remove-Item -LiteralPath $pywin32Dlls -Recurse -Force
+    $pythonwinTargets = @(Get-LocalVcRuntimeTargets -ToolsDir $vcTools -Venv $sysVenv)
+    Check "system Python fallback targets venv pythonwin" (
+        $pythonwinTargets.Count -eq 1 -and
+        $pythonwinTargets[0] -ieq $pythonwinDir
+    ) ($pythonwinTargets -join ";")
+
+    $longError = (@(1..40 | ForEach-Object { "frame $_" }) +
+        @("ImportError: DLL load failed while importing win32ui")) -join "`n"
+    $shownError = @(Format-RuntimeErrorLines -Text $longError)
+    Check "runtime error display keeps the final ImportError line" (
+        $shownError.Count -le 24 -and
+        ($shownError -join "`n") -match 'ImportError: DLL load failed while importing win32ui' -and
+        $shownError[0] -eq 'frame 1'
+    ) "lines=$($shownError.Count)"
+    Check "DLL load errors are classified" (
+        (Test-RuntimeDllError "ImportError: DLL load failed while importing win32ui") -and
+        -not (Test-RuntimeDllError "ModuleNotFoundError: No module named 'foo'")
+    )
 }
 catch {
     Write-Host "  [!!] unexpected: $($_.Exception.Message)"
