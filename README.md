@@ -1,8 +1,10 @@
 # OpenCode + Computer Use (session-scoped)
 
-This folder is a **launcher**. Double-click `Computer-Use.cmd` and OpenCode starts
-with a computer-use ability attached **to that session only**. Close OpenCode and
-the ability is gone — nothing is left enabled globally.
+This folder is a **launcher**. On Windows, double-click `Computer-Use.cmd`; on
+Linux, run `./Computer-Use.sh` (needs a system `python3` to bootstrap). Either
+way OpenCode starts with a computer-use ability attached **to that session
+only**. Close OpenCode and the ability is gone — nothing is left enabled
+globally.
 
 No global `opencode.json` is edited, no MCP server is registered machine-wide, no
 PATH entries are added, and the computer-use runtime stays inside this folder.
@@ -138,6 +140,89 @@ cd C:\Users\Admin\projects\demo
 .\Computer-Use.cmd --prompt "Open Notepad and type hello"
 ```
 
+### Linux: `Computer-Use.sh`
+
+`Computer-Use.sh` is the Linux launcher (`scripts/launcher_linux.py`). It
+mirrors `Computer-Use.cmd` / `scripts/Start-ComputerUse.ps1` and keeps the same
+runtime layout and guarantees:
+
+- Finds or downloads the pinned official Linux binaries (OpenCode 2.3.2 and uv
+  0.11.28, x64 or arm64, glibc or musl) into `.runtime/tools`, verifies
+  published SHA-256 checksums, and extracts them with Python's `tarfile`.
+- Uses uv to create a private uv-managed Python 3.12 in `.runtime/tools/python`
+  and an isolated `.runtime/venv` with `mcp>=1.10,<2`, `pillow`, `python-xlib`
+  and `mss`. Nothing is installed system-wide and no root or sudo is needed.
+- Injects the same session-only `computer` MCP server
+  (`scripts/computer_use_mcp_linux.py`), agent guide, session token and
+  launcher-PID lease through `OPENCODE_CONFIG_CONTENT`, then runs
+  `opencode --standalone [Directory] ...` from the project folder.
+- Supports the same modes as the Windows launcher:
+  `--read-only`, `--no-update`, `--reinstall`, `--selftest`, `--prepare-vendor`,
+  `--print-config`, `--status`, `--directory PATH` / `--directory=PATH` (and
+  the Windows-style `-ReadOnly`, `-NoUpdate`, `-Reinstall`, `-SelfTest`,
+  `-PrintConfig`, `-Status`, `-PrepareVendor`, `-Directory PATH` aliases).
+- Pair mode (`./Computer-Use.sh pair ...`) attaches the Linux MCP server to
+  OpenCode's background service at runtime for the launch folder only, exactly
+  like `Computer-Use.cmd pair` (including `COMPUTER_USE_PAIR_HOLD_SECONDS`).
+- On Linux the bootstrap needs `bash` and a system `python3` (3.9+; only used
+  to run the stdlib-only launcher and build the isolated runtime). `curl` is
+  optional; Python's `urllib` is the fallback. `git` is used for checkout
+  auto-updates and `tar` is not required (`tarfile` extracts the archives).
+- Recovery is provided by `scripts/launcher_recover_linux.py` (self-contained
+  like `Recover-Launcher.ps1`) with backups under
+  `.runtime/backup/local-modifications/<timestamp>/`.
+
+```bash
+# run from a terminal inside a graphical X11 or XWayland session
+./Computer-Use.sh
+
+# open a specific project folder, or pass normal opencode flags through
+./Computer-Use.sh --directory ~/projects/demo
+./Computer-Use.sh --prompt "Open Firefox and type hello"
+
+# skip the GitHub check, inspect status, or run the offline checks
+./Computer-Use.sh --no-update
+./Computer-Use.sh --status
+./Computer-Use.sh --selftest
+```
+
+Linux requirements and limits:
+
+- **Display:** an X11 session, or a Wayland session with XWayland. The Linux
+  backend drives the desktop through the X11 XTEST extension and reads windows
+  with EWMH/Xlib (`python-xlib`), and takes screenshots with `mss` or the X11
+  root window. Native Wayland windows that never talk to XWayland are not
+  visible or controllable.
+- **No accessibility tree:** AT-SPI is not required and not used. The 46 tools
+  have the same names/signatures as the Windows server, but the element-level
+  tools (`ui_tree`, `find_elements`, `click_element`, `invoke_element`,
+  `set_element_text`, `read_element`, `drag_element`, `read_table`, `menu`,
+  `file_dialog`, ...) return an explanation. `explore`/`snapshot` fall back to
+  window/EWMH details, saved `knowledge` notes, a screenshot and optional OCR;
+  use `list_windows`, `screenshot`, `click`, `type_text`, `press_keys`, `drag`
+  and `scroll` for direct control.
+- **Desktop tools (optional, never installed by the launcher):** `tesseract`
+  for local OCR (`find_text`, `click_text`, `screenshot(ocr=true)`), and one of
+  `wl-clipboard` (`wl-copy`/`wl-paste`), `xclip` or `xsel` for clipboard
+  read/write and non-ASCII paste. Missing tools produce clear degradation
+  messages instead of failures.
+- **X11 security:** XTEST input injection generally requires being able to
+  connect to the X display (local session owner). Flatpak/Snap sandboxes and
+  some display managers may restrict access; run the launcher from the same
+  graphical session that owns the display. GNOME/KDE global hotkeys may need
+  the desktop to allow the root-window grab used for **Ctrl+Alt+F12**; the
+  `pause` tool always works.
+- **Python:** `python3` must exist on the machine to start the shell
+  bootstrap. The runtime itself is private and pinned (Python 3.12 via uv);
+  package names on Debian/Ubuntu are usually `python3`, and optional desktop
+  helpers are `python3-xlib`, `tesseract-ocr`, `xclip`/`xsel`,
+  `wl-clipboard`, but the launcher installs the Python packages itself into
+  `.runtime/venv`.
+- **Preserved vendor binaries:** `./Computer-Use.sh --prepare-vendor` copies the
+  pinned Linux `opencode` and `uv` binaries into `vendor/opencode/opencode` and
+  `vendor/uv/uv` (the Windows `.exe` names are separate; do not copy vendor
+  between OSes).
+
 ### Startup countdown
 
 The banner starts with the launcher version and channel, for example
@@ -194,9 +279,9 @@ launches; the next launch retries, and files already at the new version are
 skipped. No pane is shown when the folder is already current, offline, or has no
 published release.
 
-Launcher changes (`Computer-Use.cmd`, `Start-ComputerUse.ps1`) apply on the
-**next** run; MCP server changes apply immediately because the server starts
-after the update.
+Launcher changes (`Computer-Use.cmd`, `Start-ComputerUse.ps1`,
+`Computer-Use.sh`, `launcher_linux.py`) apply on the **next** run; MCP server
+changes apply immediately because the server starts after the update.
 
 **Local source modifications.** Edited tracked files are always kept by the
 update rules above, and every launch prints a warning naming the modified or
@@ -565,9 +650,22 @@ vendor\uv\uv.exe              <- portable uv (fetches Python/packages unless bun
 .runtime\backup               <- pre-update copies; local-modifications\<timestamp>\ holds edits saved before recovery
 ```
 
+Linux additions:
+
+```text
+Computer-Use.sh                    <- Linux launcher bootstrap (bash)
+scripts\launcher_linux.py          <- Linux launcher (stdlib-only Python; mirrors Start-ComputerUse.ps1)
+scripts\update_lib_linux.py        <- Linux updater/manifest helpers (mirrors update_lib.ps1)
+scripts\launcher_recover_linux.py  <- Linux self-contained recovery (mirrors Recover-Launcher.ps1)
+scripts\computer_use_mcp_linux.py  <- Linux computer-use MCP server, 46 tools (X11/XWayland via python-xlib)
+scripts\selftest_linux.py          <- --selftest implementation for Linux
+vendor\opencode\opencode           <- portable Linux OpenCode binary (when prepared on Linux)
+vendor\uv\uv                       <- portable Linux uv binary (when prepared on Linux)
+```
+
 The vendored OpenCode binary is MIT-licensed and unmodified; version pins are the
 `$script:OpenCodeVersion` / `$script:UvVersion` constants in
-`Start-ComputerUse.ps1`.
+`Start-ComputerUse.ps1` (mirrored in `scripts\launcher_linux.py`).
 
 ## Uninstall
 

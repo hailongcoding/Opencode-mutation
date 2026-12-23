@@ -5,10 +5,11 @@
 $script:UpdateTextExtensions = @(
     ".md", ".py", ".ps1", ".psm1", ".psd1", ".cmd", ".bat", ".json",
     ".txt", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".xml", ".html",
-    ".css", ".js", ".ts", ".csv"
+    ".css", ".js", ".ts", ".csv", ".sh"
 )
 $script:UpdateTextNames = @(
-    "VERSION", ".gitignore", ".gitattributes", ".editorconfig"
+    "VERSION", ".gitignore", ".gitattributes", ".editorconfig",
+    "Computer-Use.sh"
 )
 
 # ---------------------------------------------------------------- file selection
@@ -51,7 +52,7 @@ function Get-UpdateTrackedPaths {
     }
 
     # Fallback for a folder without git: the launcher's known layout.
-    foreach ($name in @("README.md", "Computer-Use.cmd", "VERSION", ".gitignore")) {
+    foreach ($name in @("README.md", "Computer-Use.cmd", "Computer-Use.sh", "VERSION", ".gitignore")) {
         if (Test-Path -LiteralPath (Join-Path $Root $name) -PathType Leaf) {
             $paths.Add($name)
         }

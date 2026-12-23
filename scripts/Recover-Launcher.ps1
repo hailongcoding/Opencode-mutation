@@ -35,10 +35,11 @@ $script:DefaultRepo = "hailongcoding/Opencode-mutation"
 $script:TextExtensions = @(
     ".md", ".py", ".ps1", ".psm1", ".psd1", ".cmd", ".bat", ".json",
     ".txt", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".xml", ".html",
-    ".css", ".js", ".ts", ".csv"
+    ".css", ".js", ".ts", ".csv", ".sh"
 )
 $script:TextNames = @(
-    "VERSION", ".gitignore", ".gitattributes", ".editorconfig"
+    "VERSION", ".gitignore", ".gitattributes", ".editorconfig",
+    "Computer-Use.sh"
 )
 
 function Write-Step { param([string]$Message) Write-Host ("  {0}" -f $Message) -ForegroundColor DarkGray }

@@ -1,9 +1,15 @@
 # Computer use: choose the best route
 
-This session has a `computer` MCP server that can see and operate the Windows
+This session has a `computer` MCP server that can see and operate your
 desktop. It is a strong option for GUI work, not a requirement for every task.
 The goal is the user's outcome, not using a particular tool. Choose the route
 that is most effective, efficient, appropriate, and safe.
+
+The launcher ships two backends with the same 46-tool contract: Windows uses UI
+Automation (`computer_use_mcp.py`), and Linux uses X11/XWayland through XTEST and
+Xlib (`computer_use_mcp_linux.py`). The sections below describe the Windows
+accessibility-tree workflow; on Linux read **Linux backend (X11 / XWayland)** at
+the end for the differences.
 
 ## Choose the route
 
@@ -308,3 +314,43 @@ quietly switch without saying why.
 - If the user asks you to do something outside this desktop (code changes,
   web research, file edits), use the normal coding tools for that part. The
   rule is about GUI work: use the native computer tools, not COM/RPA scripts.
+
+## Linux backend (X11 / XWayland)
+
+When the MCP server is the Linux one (`scripts/computer_use_mcp_linux.py`):
+
+- **Input** goes through the X11 XTEST extension (`python-xlib`). It works on
+  X11 and XWayland windows. Native Wayland windows that never connect to XWayland
+  are not visible or controllable; enable XWayland or use X11.
+- **Screenshots** use `mss` when available, else the X11 root window. The
+  coordinate mapping of the last screenshot still applies to clicks/drags.
+- **Windows** come from EWMH (`_NET_CLIENT_LIST`, `_NET_WM_*`, `_NET_ACTIVE_WINDOW`).
+  `list_windows` gives numeric ids usable as `window="hwnd:<id>"`;
+  `focus_window`, `close_window` (EWMH close, never a blind Alt+F4) and
+  `window_action` (activate/minimize/maximize/restore/move/resize) work through
+  Xlib/EWMH.
+- **There is no accessibility tree on this backend.** Element tools (`ui_tree`,
+  `find_elements`, `click_element`, `invoke_element`, `set_element_text`,
+  `read_element`, `get_element_state`, `select_element`, `drag_element`,
+  `read_table`, `menu`, `file_dialog`, `wait_for_element`,
+  `scroll_into_view`, `highlight_element`) return a clear explanation instead
+  of guessing. `explore`, `snapshot` and `ui_tree` fall back to window details,
+  EWMH state, saved `knowledge` notes and an optional OCR readout. Use
+  `explore`/`list_windows` first, then `screenshot` + `click`/`type_text`/
+  `press_keys`/`drag`/`scroll`, verifying with fresh screenshots and receipts.
+- **OCR** (`find_text`, `click_text`, `screenshot(ocr=True)`) uses the optional
+  local `tesseract` CLI on the screenshot pixels. If it is missing, those calls
+  say so clearly.
+- **Clipboard** uses `wl-clipboard` (`wl-copy`/`wl-paste`), `xclip` or `xsel`
+  when installed. Non-ASCII `type_text` needs one of them; ASCII is typed via
+  XTEST keysyms. When none is installed, `clipboard` and non-ASCII paste report
+  which package to install.
+- **Pause**: `pause(action="on"|"off"|"toggle")`, `release_all` and
+  **Ctrl+Alt+F12** (grabbed with XGrabKey on the root window when possible)
+  work the same as on Windows. Read-only mode blocks every input, window and
+  launch tool while keeping inspection tools available.
+- **Audit log**: `.runtime/logs/actions.log` (same rotation at 5 MB and typed
+  text redaction). `runtime_status` reports X11/XTEST/clipboard/OCR health.
+- 46 tools are registered with the same names, descriptions and parameter
+  signatures as the Windows server, so tool calls written for one platform
+  work on the other except where the notes above say the backend differs.
