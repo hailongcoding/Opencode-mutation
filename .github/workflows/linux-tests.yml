@@ -19,10 +19,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Offline self-test (no DISPLAY)
+      - name: Launcher self-test (offline, no DISPLAY)
         run: |
           unset DISPLAY
-          python3 scripts/selftest_linux.py
+          ./Computer-Use.sh --no-update --selftest
 
       - name: Install X11 test tools
         run: |
