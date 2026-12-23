@@ -312,13 +312,18 @@ def _safe_target(root: str, relative_path: str) -> str:
     return target
 
 
-def copy_tree_file(source: str, destination: str) -> None:
+def copy_tree_file(source: str, destination: str, executable: bool = False) -> None:
     parent = os.path.dirname(destination)
     if parent:
         os.makedirs(parent, exist_ok=True)
     temporary = destination + ".update-tmp"
     try:
         shutil.copyfile(source, temporary)
+        if executable and os.name == "posix":
+            try:
+                os.chmod(temporary, 0o755)
+            except OSError:
+                pass
         os.replace(temporary, destination)
     except Exception:
         try:
@@ -380,7 +385,8 @@ def apply_update_plan(plan: dict, root: str, new_root: str, backup_root: str, ve
             try:
                 source = _safe_target(new_root, entry["path"])
                 destination = _safe_target(root, entry["path"])
-                copy_tree_file(source, destination)
+                copy_tree_file(source, destination,
+                               executable=(entry["path"] == "Computer-Use.sh"))
                 result[counter] += 1
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{action} {entry['path']}: {exc}")
@@ -389,7 +395,8 @@ def apply_update_plan(plan: dict, root: str, new_root: str, backup_root: str, ve
         try:
             source = _safe_target(new_root, entry["path"])
             destination = _safe_target(root, entry["path"]) + ".new"
-            copy_tree_file(source, destination)
+            copy_tree_file(source, destination,
+                           executable=(entry["path"] == "Computer-Use.sh"))
             result["conflicts"] += 1
         except Exception as exc:  # noqa: BLE001
             errors.append(f"conflict {entry['path']}: {exc}")
@@ -415,7 +422,8 @@ def restore_release_files(root: str, release_root: str, new_files: dict[str, dic
             if fingerprints_equal(fingerprint(destination, p), new_files[p]):
                 result["unchanged"] += 1
                 continue
-            copy_tree_file(source, destination)
+            copy_tree_file(source, destination,
+                           executable=(p == "Computer-Use.sh"))
             result["restored"] += 1
         except Exception as exc:  # noqa: BLE001
             errors.append(f"restore {p}: {exc}")
@@ -552,6 +560,11 @@ def extract_zip(zip_path: str, destination: str) -> None:
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with archive.open(member) as source, open(target, "wb") as sink:
                 shutil.copyfileobj(source, sink)
+            if os.name == "posix" and (name == "Computer-Use.sh" or ((member.external_attr >> 16) & 0o111)):
+                try:
+                    os.chmod(target, 0o755)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

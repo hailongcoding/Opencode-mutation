@@ -571,10 +571,14 @@ function New-ReleaseBundle {
     try {
         foreach ($rel in $manifest.files.Keys) {
             $full = Join-Path $Root ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
-            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $entry = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $archive, $full, $rel,
                 [IO.Compression.CompressionLevel]::Optimal
-            ) | Out-Null
+            )
+            if ($rel -eq "Computer-Use.sh") {
+                # Unix mode 100755 so unzip on Linux keeps the launcher executable.
+                $entry.ExternalAttributes = ([Convert]::ToInt32("100755", 8) -shl 16)
+            }
         }
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $archive, $manifestPath, "manifest.json",
