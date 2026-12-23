@@ -50,11 +50,8 @@ jobs:
           cfg = json.loads(sys.argv[1])
           server = cfg["mcp"]["servers"]["computer"]
           assert server["command"][1].endswith("computer_use_mcp_linux.py"), server
-          blob = json.dumps(cfg)
-          assert "COMPUTER_USE_SESSION_TOKEN" in blob
-          token = server["environment"].get("COMPUTER_USE_SESSION_TOKEN", "")
-          assert re.fullmatch(r"[0-9a-f]{32}", token), repr(token)
-          assert "<session-token>" not in sys.argv[1]
+          assert server["environment"]["COMPUTER_USE_SESSION_TOKEN"] == "<session-token>", server["environment"]
+          assert not re.search(r"[0-9a-f]{32}", sys.argv[1])
           print("print-config JSON OK")
           PY
 
