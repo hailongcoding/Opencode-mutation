@@ -28,7 +28,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            xvfb openbox x11-utils x11-apps xterm xclip tesseract-ocr tesseract-ocr-eng
+            xvfb openbox x11-utils x11-apps xterm xclip tesseract-ocr tesseract-ocr-eng \
+            xfonts-base fonts-dejavu-core
+          command -v xmessage xterm xclip tesseract openbox
 
       - name: Launcher self-test with live X11 desktop (Xvfb + openbox)
         run: |

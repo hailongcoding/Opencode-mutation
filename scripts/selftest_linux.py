@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -362,55 +363,491 @@ def check_launcher(temp_dir: str) -> None:
 
 
 async def check_live() -> None:
+    """Exercise the MCP server against a real X11 desktop when DISPLAY is set."""
     if not (os.environ.get("DISPLAY") or "").strip():
         print("  [--] Live desktop checks skipped (DISPLAY is not set).", flush=True)
         return
+    from PIL import Image
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
+
+    tag = uuid.uuid4().hex[:6]
+    work_dir = tempfile.mkdtemp(prefix="cu-live-selftest-")
+    cleanup_pids: set[int] = set()
+    delayed = None
+    msg_title = f"selftest-{tag}-msg"
+    xterm_title = f"selftest-{tag}-xterm"
+    result_prefix = f"selftest-{tag}-result-"
+    change_title = f"selftest-{tag}-change"
+    probe_script = os.path.join(work_dir, "probe.sh")
+    with open(probe_script, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/bin/sh\n"
+            "printf 'SELFTEST_READY\\n'\n"
+            "stty -echo\n"
+            "IFS= read -r line\n"
+            "printf 'TYPED %s\\n' \"$line\"\n"
+            f"xmessage -title \"{result_prefix}$line\" -buttons CLOSEIT:0 -center "
+            "-fn 10x20 -bg white -fg black \"RESULT $line\" &\n"
+            "sleep 60\n"
+        )
+    os.chmod(probe_script, 0o755)
+
+    def image_size(content) -> tuple[int, int] | None:
+        image = next((b for b in content if type(b).__name__ == "ImageContent"), None)
+        if image is None:
+            return None
+        return Image.open(io.BytesIO(base64.b64decode(image.data))).size
+
+    def parse_pid(text: str) -> int:
+        match = re.search(r"^pid: (\d+)$", text, re.M)
+        return int(match.group(1)) if match else 0
+
+    def parse_rect(text: str) -> tuple[int, int, int, int] | None:
+        match = re.search(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", text)
+        if not match:
+            return None
+        return tuple(int(v) for v in match.groups())  # type: ignore[return-value]
 
     env = dict(os.environ)
     env["COMPUTER_USE_SESSION_TOKEN"] = "selftest-live"
     env["COMPUTER_USE_PARENT_PID"] = str(os.getpid())
     env.pop("COMPUTER_USE_READ_ONLY", None)
     params = StdioServerParameters(command=sys.executable, args=[str(SERVER)], env=env)
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await asyncio.wait_for(session.initialize(), timeout=30)
 
-            async def call(tool: str, args: dict | None = None, timeout: float = 40) -> tuple[str, list]:
-                reply = await asyncio.wait_for(session.call_tool(tool, args or {}), timeout=timeout)
-                text = " ".join(getattr(block, "text", "") for block in reply.content
-                                if hasattr(block, "text"))
-                return text, list(reply.content)
+    try:
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await asyncio.wait_for(session.initialize(), timeout=30)
 
-            text, _ = await call("runtime_status")
+                async def call(tool: str, args: dict | None = None, timeout: float = 40) -> tuple[str, list]:
+                    reply = await asyncio.wait_for(session.call_tool(tool, args or {}), timeout=timeout)
+                    text = " ".join(getattr(block, "text", "") for block in reply.content
+                                    if hasattr(block, "text"))
+                    return text, list(reply.content)
+
+                saved_clipboard: str | None = None
+                clipboard_dirty = False
+                try:
+                    # Basic health, screen and image capture.
+                    text, _ = await call("runtime_status")
+                    try:
+                        status = json.loads(text)
+                        health = status.get("health", {})
+                        record("Live runtime_status answers",
+                               status.get("session_token") == "active"
+                               and health.get("x11") == "available"
+                               and health.get("xtest") is True,
+                               f"x11={health.get('x11')} xtest={health.get('xtest')} "
+                               f"clipboard={health.get('clipboard')} tesseract={health.get('tesseract')}")
+                    except Exception as exc:  # noqa: BLE001
+                        record("Live runtime_status answers", False, f"{exc}: {text[:100]}")
+                    text, _ = await call("screen_info")
+                    record("Live screen_info answers", "primary_screen=" in text, text[:100])
+                    _, content = await call("screenshot", {"max_width": 1280})
+                    size = image_size(content)
+                    record("Live screenshot returns an image",
+                           size is not None and size[0] > 0 and size[1] > 0,
+                           f"{size[0]}x{size[1]}" if size else "no ImageContent")
+                    text, _ = await call("list_windows")
+                    record("Live list_windows answers", isinstance(text, str) and len(text) > 0, text[:80])
+
+                    # A real X client: xmessage with large OCR-friendly text and a button.
+                    text, _ = await call("launch", {
+                        "target": "xmessage",
+                        "wait_for": msg_title,
+                        "timeout": 12,
+                        "arguments": (
+                            f"-title {msg_title} -buttons CONTINUE:0,QUIT:1 -center -fn 10x20 "
+                            f"-bg white -fg black 'SELFTEST LINUX {tag}'"
+                        ),
+                    })
+                    record("Live launch shows an xmessage window",
+                           "new window appeared" in text and msg_title in text, text[:180])
+
+                    text, _ = await call("explore", {"window": msg_title})
+                    cleanup_pids.add(parse_pid(text))
+                    record("Live explore reports window geometry",
+                           f"window: '{msg_title}'" in text and "accessibility: unavailable" in text,
+                           text.splitlines()[0][:120] if text else "")
+                    record("Live explore OCR reads xmessage text",
+                           "SELFTEST" in text and "OCR text:" in text,
+                           next((line for line in text.splitlines() if "SELFTEST" in line), text[:140]))
+
+                    text, _ = await call("list_windows")
+                    msg_line = next((line for line in text.splitlines() if msg_title in line), "")
+                    record("Live list_windows marks active window",
+                           bool(msg_line) and msg_line.lstrip().startswith("*"), msg_line[:140])
+
+                    text, _ = await call("focus_window", {"title": msg_title})
+                    record("Live focus_window focuses xmessage", text.startswith("ok: focused"), text[:120])
+
+                    text, content = await call("screenshot", {"window": msg_title, "max_width": 1000})
+                    size = image_size(content)
+                    record("Live screenshot(window=...) captures window",
+                           size is not None and size[0] > 100 and f"window '{msg_title}'" in text,
+                           f"{size} {text[:100]}")
+
+                    text, content = await call("snapshot", {"window": msg_title, "max_width": 1000})
+                    size = image_size(content)
+                    record("Live snapshot returns window summary and screenshot",
+                           size is not None and f"window: '{msg_title}'" in text,
+                           f"{size} {text[:120]}")
+
+                    text, _ = await call("screen_info")
+                    record("Live screen_info exposes screenshot mapping",
+                           "screenshot_mapping={" in text and '"origin_y"' in text, text[-160:])
+
+                    # Window management through EWMH (move/resize/maximize/restore/minimize/activate).
+                    text, _ = await call("window_action", {"title": msg_title, "action": "move", "x": 80, "y": 100})
+                    rect = parse_rect(text)
+                    record("Live window_action move",
+                           text.startswith("move: ") and rect is not None
+                           and abs(rect[0] - 80) <= 40 and abs(rect[1] - 100) <= 40, text[:140])
+                    text, _ = await call("window_action", {
+                        "title": msg_title, "action": "resize", "width": 420, "height": 180,
+                    })
+                    rect = parse_rect(text)
+                    record("Live window_action resize",
+                           text.startswith("resize: ") and rect is not None
+                           and abs(rect[2] - 420) <= 45 and abs(rect[3] - 180) <= 45, text[:140])
+                    text, _ = await call("window_action", {
+                        "title": msg_title, "action": "move_resize",
+                        "x": 120, "y": 120, "width": 400, "height": 160,
+                    })
+                    rect = parse_rect(text)
+                    record("Live window_action move_resize",
+                           text.startswith("move_resize: ") and rect is not None
+                           and abs(rect[0] - 120) <= 45 and abs(rect[1] - 120) <= 45
+                           and abs(rect[2] - 400) <= 45 and abs(rect[3] - 160) <= 45, text[:140])
+
+                    text, _ = await call("window_action", {"title": msg_title, "action": "maximize"})
+                    await call("wait_for_idle", {"idle_ms": 400, "timeout": 5})
+                    max_rect = parse_rect(text)
+                    record("Live window_action maximize",
+                           text.startswith("maximize: ") and max_rect is not None
+                           and max_rect[2] >= 1200 and max_rect[3] >= 740, text[:140])
+
+                    text, _ = await call("window_action", {"title": msg_title, "action": "restore"})
+                    restore_rect = parse_rect(text)
+                    record("Live window_action restore unmaximizes",
+                           text.startswith("restore: ") and restore_rect is not None
+                           and restore_rect[2] <= 520 and restore_rect[3] <= 320, text[:140])
+
+                    text, _ = await call("window_action", {"title": msg_title, "action": "minimize"})
+                    await call("wait_for_idle", {"idle_ms": 400, "timeout": 5})
+                    listed, _ = await call("list_windows")
+                    min_line = next((line for line in listed.splitlines() if msg_title in line), "")
+                    record("Live window_action minimize",
+                           text.startswith("minimize: ") and "[min]" in min_line,
+                           f"{text[:70]} | {min_line[:100]}")
+
+                    text, _ = await call("snapshot", {"window": msg_title})
+                    record("Live snapshot reports minimized window", "is minimized" in text, text[-140:])
+
+                    text, _ = await call("window_action", {"title": msg_title, "action": "activate"})
+                    await call("wait_for_idle", {"idle_ms": 400, "timeout": 5})
+                    listed, _ = await call("list_windows")
+                    act_line = next((line for line in listed.splitlines() if msg_title in line), "")
+                    record("Live window_action activate restores minimized window",
+                           text.startswith("ok: focused") and "[min]" not in act_line,
+                           f"{text[:80]} | {act_line[:100]}")
+
+                    text, _ = await call("wait_for_window", {"title": msg_title, "timeout": 3})
+                    record("Live wait_for_window finds an existing window",
+                           text.startswith("appeared after") and msg_title in text, text[:140])
+
+                    text, _ = await call("find_text", {"text": "SELFTEST", "window": msg_title})
+                    record("Live find_text finds xmessage text",
+                           text.startswith("found ") and "SELFTEST" in text, text.splitlines()[0][:140])
+
+                    _, content = await call("screenshot", {"window": msg_title, "max_width": 1000})
+                    msg_size = image_size(content)
+                    probe_x = msg_size[0] // 2 if msg_size else 20
+                    probe_y = msg_size[1] // 2 if msg_size else 20
+                    text, _ = await call("probe", {"x": probe_x, "y": probe_y})
+                    record("Live probe explains missing cursor/accessibility info",
+                           "probe image" in text and "cursor: not exposed" in text
+                           and "no accessibility element" in text, text.splitlines()[0][:120])
+
+                    text, _ = await call("click_text", {"text": "CONTINUE", "window": msg_title})
+                    record("Live click_text clicks xmessage button",
+                           text.startswith("clicked text ") and "CONTINUE" in text, text[:160])
+                    text, _ = await call("wait_for_window", {"title": msg_title, "state": "close", "timeout": 6})
+                    record("Live click_text closed xmessage",
+                           text.startswith("closed after") or text.startswith("already closed"), text[:140])
+                    listed, _ = await call("list_windows")
+                    if any(msg_title in line for line in listed.splitlines()):
+                        await call("close_window", {"title": msg_title, "wait": 1.5})
+
+                    # A real terminal to test typing, shifted characters, keys, mouse and clipboard paste.
+                    xterm_args = (
+                        f'-T {xterm_title} -fa "DejaVu Sans Mono" -fs 16 '
+                        f"-geometry 80x18+40+60 -e {probe_script}"
+                    )
+                    text, _ = await call("launch", {
+                        "target": "xterm", "wait_for": xterm_title, "timeout": 12, "arguments": xterm_args,
+                    })
+                    record("Live launch shows an xterm window",
+                           "new window appeared" in text and xterm_title in text, text[:180])
+                    text, _ = await call("focus_window", {"title": xterm_title})
+                    record("Live focus_window focuses xterm", text.startswith("ok: focused"), text[:120])
+                    explored, _ = await call("explore", {"window": xterm_title})
+                    cleanup_pids.add(parse_pid(explored))
+
+                    found = ""
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        found, _ = await call("find_text", {"text": "SELFTEST", "window": xterm_title})
+                        if found.startswith("found "):
+                            break
+                        await asyncio.sleep(0.4)
+                    record("Live xterm renders OCR-readable text", found.startswith("found "),
+                           found.splitlines()[0][:140])
+
+                    shot_text, content = await call("screenshot", {"window": xterm_title, "max_width": 1000})
+                    xterm_size = image_size(content)
+                    record("Live screenshot(window=...) captures xterm",
+                           xterm_size is not None and xterm_size[0] > 300 and xterm_size[1] > 120,
+                           f"{xterm_size} {shot_text[:90]}")
+                    ix = xterm_size[0] // 2 if xterm_size else 100
+                    iy = xterm_size[1] // 2 if xterm_size else 100
+
+                    text, _ = await call("click", {"x": ix, "y": iy})
+                    record("Live click positions pointer in xterm",
+                           text.startswith("left click x1 at image") and "-> screen (" in text,
+                           text.splitlines()[0][:140])
+
+                    text, _ = await call("type_text", {"text": "Hello_42!", "press_enter": True})
+                    record("Live type_text sends shifted ASCII and Enter",
+                           text.startswith("typed 9 character(s) and pressed Enter"),
+                           text.splitlines()[0][:140])
+                    result_title = f"{result_prefix}Hello_42!"
+                    text, _ = await call("wait_for_window", {"title": result_title, "timeout": 8})
+                    record("Live typed text reached xterm stdin",
+                           text.startswith("appeared after") and result_title in text, text[-260:])
+
+                    text, _ = await call("explore", {"window": result_prefix})
+                    cleanup_pids.add(parse_pid(text))
+                    text, _ = await call("find_text", {"text": "RESULT", "window": result_prefix})
+                    record("Live result xmessage is OCR-readable",
+                           text.startswith("found ") and "RESULT" in text, text.splitlines()[0][:140])
+
+                    text, _ = await call("close_window", {"title": result_title})
+                    record("Live close_window closes the result dialog",
+                           text.startswith("ok: closed:"), text[:140])
+                    text, _ = await call("wait_for_window", {"title": result_title, "state": "close", "timeout": 4})
+                    record("Live wait_for_window sees a window close",
+                           text.startswith("closed after") or text.startswith("already closed"), text[:140])
+
+                    text, _ = await call("find_text", {"text": "TYPED", "window": xterm_title})
+                    record("Live xterm shows typed output", text.startswith("found "),
+                           text.splitlines()[0][:140])
+
+                    shot_text, content = await call("screenshot", {"window": xterm_title, "max_width": 1000})
+                    xterm_size = image_size(content)
+                    if xterm_size:
+                        ix, iy = xterm_size[0] // 2, xterm_size[1] // 2
+                    text, _ = await call("focus_window", {"title": xterm_title})
+                    record("Live focus_window returns focus to xterm",
+                           text.startswith("ok: focused"), text[:120])
+
+                    text, _ = await call("move", {"x": ix, "y": iy})
+                    record("Live move places the pointer",
+                           text.startswith("pointer at screen ("), text[:90])
+                    text, _ = await call("probe", {"x": ix, "y": iy})
+                    record("Live probe over xterm returns hover report",
+                           "probe image" in text and "hover:" in text, text.splitlines()[0][:120])
+
+                    text, _ = await call("press_keys", {"keys": "esc"})
+                    record("Live press_keys sends a named key", text.startswith("pressed esc"),
+                           text.splitlines()[0][:100])
+                    text, _ = await call("key_down", {"keys": "shift"})
+                    record("Live key_down holds modifier", text.startswith("holding shift"), text[:100])
+                    text, _ = await call("key_up", {"keys": "shift"})
+                    record("Live key_up releases modifier", text.startswith("released shift"), text[:100])
+                    text, _ = await call("hold_key", {"keys": "shift", "seconds": 0.1})
+                    record("Live hold_key holds and releases",
+                           text.startswith("held shift for 0.1s and released"), text[:100])
+                    text, _ = await call("mouse_button", {"action": "down", "button": "left"})
+                    down_ok = text.startswith("left mouse button down at (")
+                    text, _ = await call("mouse_button", {"action": "up", "button": "left"})
+                    record("Live mouse_button presses and releases",
+                           down_ok and text.startswith("left mouse button up at ("), text[:100])
+                    text, _ = await call("scroll", {"amount": -2, "x": ix, "y": iy})
+                    record("Live scroll sends wheel notches", text.startswith("scrolled -2 vertical"),
+                           text[:100])
+                    text, _ = await call("drag", {
+                        "x1": max(5, ix - 30), "y1": iy - 8, "x2": ix + 30, "y2": iy - 8,
+                    })
+                    record("Live drag moves pointer with button held",
+                           text.startswith("dragged (") and "-> (" in text,
+                           text.splitlines()[0][:140])
+
+                    text, _ = await call("press_keys", {"keys": "ctrl+c"})
+                    record("Live press_keys sends ctrl+c", text.startswith("pressed ctrl+c"),
+                           text.splitlines()[0][:100])
+                    text, _ = await call("wait_for_window", {
+                        "title": xterm_title, "state": "close", "timeout": 6,
+                    })
+                    record("Live ctrl+c ended the xterm session",
+                           text.startswith("closed after") or text.startswith("already closed"),
+                           text[-180:])
+
+                    # Clipboard round-trip (Unicode), paste route, and clipboard restoration.
+                    previous, _ = await call("clipboard", {"action": "get"})
+                    if previous.startswith("clipboard ("):
+                        saved_clipboard = previous.split("\n", 1)[1] if "\n" in previous else ""
+                    clip_value = f"clipboard-selftest-{tag}-äöü-42"
+                    text, _ = await call("clipboard", {"action": "set", "text": clip_value})
+                    clipboard_dirty = True
+                    got, _ = await call("clipboard", {"action": "get"})
+                    record("Live clipboard set/get round-trips Unicode",
+                           text.startswith("clipboard set") and clip_value in got,
+                           got[:140].replace("\n", " "))
+                    text, _ = await call("type_text", {"text": "é", "method": "paste"})
+                    after, _ = await call("clipboard", {"action": "get"})
+                    record("Live type_text paste route restores clipboard",
+                           text.startswith("typed 1 character(s)") and clip_value in after,
+                           f"{text.splitlines()[0][:70]} | {after[:80].replace(chr(10), ' ')}")
+
+                    # wait_for_change / wait_for_idle against a delayed new window.
+                    delayed = subprocess.Popen(
+                        ["/bin/sh", "-c",
+                         f"sleep 1; exec xmessage -title {change_title} -buttons GONE:0 -center "
+                         "-fn 10x20 -bg white -fg black 'CHANGE_TEST'"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                    )
+                    text, _ = await call("wait_for_change", {
+                        "monitor": 0, "timeout": 8, "threshold": 0.05, "interval": 0.1,
+                    })
+                    record("Live wait_for_change detects a new window", text.startswith("changed after"),
+                           text[:140])
+                    text, _ = await call("wait_for_window", {"title": change_title, "timeout": 4})
+                    record("Live wait_for_window sees a new window appear",
+                           text.startswith("appeared after") and change_title in text, text[:140])
+                    explored, _ = await call("explore", {"window": change_title})
+                    cleanup_pids.add(parse_pid(explored))
+                    text, _ = await call("wait_for_idle", {"idle_ms": 400, "timeout": 5})
+                    record("Live wait_for_idle settles", text.startswith("idle after"), text[:120])
+                    text, _ = await call("close_window", {"title": change_title})
+                    record("Live close_window closes a new window", text.startswith("ok: closed:"), text[:140])
+                    text, _ = await call("wait_for_window", {
+                        "title": change_title, "state": "close", "timeout": 4,
+                    })
+                    record("Live wait_for_window sees a window disappear",
+                           text.startswith("closed after") or text.startswith("already closed"), text[:140])
+
+                    text, _ = await call("find_text", {"text": "__selftest_absent_text__"})
+                    record("Live find_text degrades cleanly",
+                           "no text matching" in text or "OCR unavailable" in text, text[:80])
+
+                    # Contract for element-level tools on a backend without an accessibility tree.
+                    text, _ = await call("ui_tree", {"title": f"selftest-{tag}"})
+                    record("Live ui_tree explains no accessibility tree",
+                           "no accessible controls" in text and "no desktop accessibility tree" in text,
+                           text[:120])
+                    text, _ = await call("find_elements", {"query": "OK"})
+                    record("Live find_elements explains no accessibility tree",
+                           text.startswith("find_elements:") and "no desktop accessibility tree" in text,
+                           text[:120])
+
+                    # Pause policy.
+                    await call("pause", {"action": "on"})
+                    blocked, _ = await call("click", {"x": 1, "y": 1})
+                    record("Live pause blocks click", blocked.startswith("PAUSED:"), blocked[:60])
+                    blocked_type, _ = await call("type_text", {"text": "x"})
+                    listed, _ = await call("list_windows")
+                    status_text, _ = await call("runtime_status")
+                    try:
+                        paused = json.loads(status_text).get("paused") is True
+                    except Exception:  # noqa: BLE001
+                        paused = False
+                    record("Live pause blocks type_text and still allows inspection",
+                           blocked_type.startswith("PAUSED:") and isinstance(listed, str)
+                           and len(listed) > 0 and paused, f"{blocked_type[:50]} paused={paused}")
+                    await call("release_all")
+                    await call("pause", {"action": "off"})
+                finally:
+                    try:
+                        if saved_clipboard and clipboard_dirty:
+                            await asyncio.wait_for(session.call_tool(
+                                "clipboard", {"action": "set", "text": saved_clipboard}), timeout=5)
+                    except Exception:
+                        pass
+                    try:
+                        leftover, _ = await asyncio.wait_for(session.call_tool(
+                            "explore", {"window": result_prefix}), timeout=6)
+                        extra = " ".join(
+                            getattr(b, "text", "") for b in leftover.content if hasattr(b, "text"))
+                        cleanup_pids.add(parse_pid(extra))
+                    except Exception:
+                        pass
+                    for title in (msg_title, xterm_title, result_prefix, change_title):
+                        try:
+                            await asyncio.wait_for(session.call_tool(
+                                "close_window", {"title": title, "wait": 0.2}), timeout=3)
+                        except Exception:
+                            pass
+
+        # Read-only policy in a second real server process.
+        ro_env = dict(env)
+        ro_env["COMPUTER_USE_SESSION_TOKEN"] = "selftest-readonly"
+        ro_env["COMPUTER_USE_READ_ONLY"] = "1"
+        ro_params = StdioServerParameters(command=sys.executable, args=[str(SERVER)], env=ro_env)
+        async with stdio_client(ro_params) as (ro_read, ro_write):
+            async with ClientSession(ro_read, ro_write) as ro_session:
+                await asyncio.wait_for(ro_session.initialize(), timeout=30)
+
+                async def ro_call(tool: str, args: dict | None = None,
+                                  timeout: float = 40) -> tuple[str, list]:
+                    reply = await asyncio.wait_for(ro_session.call_tool(tool, args or {}), timeout=timeout)
+                    text = " ".join(getattr(block, "text", "") for block in reply.content
+                                    if hasattr(block, "text"))
+                    return text, list(reply.content)
+
+                text, _ = await ro_call("runtime_status")
+                try:
+                    ro_flag = json.loads(text).get("read_only") is True
+                except Exception:  # noqa: BLE001
+                    ro_flag = False
+                record("Live read-only runtime_status flags read_only", ro_flag, f"read_only={ro_flag}")
+                text, content = await ro_call("screenshot", {"max_width": 640})
+                record("Live read-only allows screenshot",
+                       image_size(content) is not None and "screenshot" in text, text[:90])
+                text, _ = await ro_call("list_windows")
+                record("Live read-only allows list_windows",
+                       isinstance(text, str) and len(text) > 0,
+                       text.splitlines()[0][:90] if text else "")
+                text, _ = await ro_call("click", {"x": 10, "y": 10})
+                record("Live read-only blocks click", text.startswith("BLOCKED:"), text[:80])
+                text, _ = await ro_call("type_text", {"text": "x"})
+                record("Live read-only blocks type_text", text.startswith("BLOCKED:"), text[:80])
+                text, _ = await ro_call("launch", {
+                    "target": "xmessage", "wait": 0.2, "arguments": "-title should-not-start",
+                })
+                record("Live read-only blocks launch", text.startswith("BLOCKED:"), text[:80])
+                text, _ = await ro_call("clipboard", {"action": "set", "text": "blocked"})
+                record("Live read-only blocks clipboard set", text.startswith("BLOCKED:"), text[:80])
+                text, _ = await ro_call("clipboard", {"action": "get"})
+                record("Live read-only allows clipboard get", text.startswith("clipboard ("),
+                       text[:60].replace("\n", " "))
+    finally:
+        if delayed is not None and delayed.poll() is None:
             try:
-                status = json.loads(text)
-                record("Live runtime_status answers", status.get("session_token") == "active",
-                       f"x11={status.get('health', {}).get('x11')} xtest={status.get('health', {}).get('xtest')}")
-            except Exception as exc:  # noqa: BLE001
-                record("Live runtime_status answers", False, f"{exc}: {text[:100]}")
-            text, _ = await call("screen_info")
-            record("Live screen_info answers", "primary_screen=" in text, text[:100])
-            _, content = await call("screenshot", {"max_width": 1280})
-            image = next((block for block in content if type(block).__name__ == "ImageContent"), None)
-            if image is None:
-                record("Live screenshot returns an image", False, "no ImageContent")
-            else:
-                from PIL import Image
-
-                size = Image.open(io.BytesIO(base64.b64decode(image.data))).size
-                record("Live screenshot returns an image", size[0] > 0 and size[1] > 0, f"{size[0]}x{size[1]}")
-            text, _ = await call("list_windows")
-            record("Live list_windows answers", isinstance(text, str) and len(text) > 0, text[:80])
-            await call("pause", {"action": "on"})
-            blocked, _ = await call("click", {"x": 1, "y": 1})
-            record("Live pause blocks click", blocked.startswith("PAUSED:"), blocked[:60])
-            await call("release_all")
-            await call("pause", {"action": "off"})
-            text, _ = await call("find_text", {"text": "__selftest_absent_text__"})
-            record("Live find_text degrades cleanly",
-                   "no text matching" in text or "OCR unavailable" in text, text[:80])
+                delayed.terminate()
+            except Exception:
+                pass
+        for pid in cleanup_pids:
+            if pid <= 0:
+                continue
+            try:
+                cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+                if tag.encode() in cmdline:
+                    os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def main() -> int:
