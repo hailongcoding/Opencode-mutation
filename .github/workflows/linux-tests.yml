@@ -1,0 +1,64 @@
+name: Linux launcher tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Offline self-test (no DISPLAY)
+        run: |
+          unset DISPLAY
+          python3 scripts/selftest_linux.py
+
+      - name: Install X11 test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox x11-utils x11-apps xterm xclip tesseract-ocr tesseract-ocr-eng
+
+      - name: Launcher self-test with live X11 desktop (Xvfb + openbox)
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            set -e
+            openbox --sm-disable >/tmp/openbox.log 2>&1 &
+            sleep 2
+            xdpyinfo | head -n 5
+            ./Computer-Use.sh --no-update --selftest
+          '
+
+      - name: Launcher status, config preview and portable vendor
+        run: |
+          ./Computer-Use.sh --no-update --status
+          ./Computer-Use.sh --no-update --prepare-vendor
+          cfg="$(./Computer-Use.sh --no-update --print-config | tail -n 1)"
+          python3 - "$cfg" <<'PY'
+          import json, sys
+          cfg = json.loads(sys.argv[1])
+          server = cfg["mcp"]["servers"]["computer"]
+          assert server["command"][1].endswith("computer_use_mcp_linux.py"), server
+          blob = json.dumps(cfg)
+          assert "COMPUTER_USE_SESSION_TOKEN" in blob
+          assert "selftest" not in server["environment"].get("COMPUTER_USE_SESSION_TOKEN", "")
+          assert len(server["environment"]["COMPUTER_USE_SESSION_TOKEN"]) == 64
+          print("print-config JSON OK")
+          PY
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          cat /tmp/openbox.log 2>/dev/null || true
+          find .runtime/logs -type f -maxdepth 2 -print -exec tail -n 80 {} \; 2>/dev/null || true
