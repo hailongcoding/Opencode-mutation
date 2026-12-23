@@ -46,14 +46,15 @@ jobs:
           ./Computer-Use.sh --no-update --prepare-vendor
           cfg="$(./Computer-Use.sh --no-update --print-config | tail -n 1)"
           python3 - "$cfg" <<'PY'
-          import json, sys
+          import json, re, sys
           cfg = json.loads(sys.argv[1])
           server = cfg["mcp"]["servers"]["computer"]
           assert server["command"][1].endswith("computer_use_mcp_linux.py"), server
           blob = json.dumps(cfg)
           assert "COMPUTER_USE_SESSION_TOKEN" in blob
-          assert "selftest" not in server["environment"].get("COMPUTER_USE_SESSION_TOKEN", "")
-          assert len(server["environment"]["COMPUTER_USE_SESSION_TOKEN"]) == 64
+          token = server["environment"].get("COMPUTER_USE_SESSION_TOKEN", "")
+          assert re.fullmatch(r"[0-9a-f]{32}", token), repr(token)
+          assert "<session-token>" not in sys.argv[1]
           print("print-config JSON OK")
           PY
 
