@@ -425,6 +425,7 @@ async def check_live() -> None:
     env = dict(os.environ)
     env["COMPUTER_USE_SESSION_TOKEN"] = "selftest-live"
     env["COMPUTER_USE_PARENT_PID"] = str(os.getpid())
+    env["COMPUTER_USE_DEBUG_OCR"] = "1"
     env.pop("COMPUTER_USE_READ_ONLY", None)
     params = StdioServerParameters(command=sys.executable, args=[str(SERVER)], env=env)
 
