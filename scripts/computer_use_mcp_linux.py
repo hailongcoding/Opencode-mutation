@@ -445,26 +445,9 @@ def _ocr(data: bytes) -> str:
     return done.stdout.decode("utf-8", errors="replace").strip()
 
 
-def _ocr_lines(image) -> list[dict]:
-    """OCR word boxes grouped into lines. Requires the optional Tesseract CLI."""
-    exe = _tesseract_exe()
-    if not exe:
-        return []
-    try:
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        done = subprocess.run(
-            [exe, "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
-            input=buffer.getvalue(),
-            capture_output=True,
-            timeout=30,
-        )
-    except Exception:
-        return []
-    if done.returncode != 0:
-        return []
+def _parse_ocr_tsv(text: str) -> list[dict]:
+    """Group Tesseract TSV word rows into lines with image-space boxes."""
     lines: dict[tuple, dict] = {}
-    text = done.stdout.decode("utf-8", errors="replace")
     for row in text.splitlines()[1:]:
         parts = row.split("\t")
         if len(parts) < 12:
@@ -476,9 +459,16 @@ def _ocr_lines(image) -> list[dict]:
             confidence = float(parts[10])
         except ValueError:
             continue
-        if confidence < 20:
+        # Low-confidence words are still useful text: Tesseract often reports
+        # modest confidence for clean bitmap UI text, and raw OCR output keeps
+        # the same words. Keep every recognized word; only skip structural
+        # rows that carry a negative confidence (no word box).
+        if confidence < 0:
             continue
-        left, top, width, height = (int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9]))
+        try:
+            left, top, width, height = (int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9]))
+        except ValueError:
+            continue
         key = (parts[1], parts[2], parts[3], parts[4])
         line = lines.setdefault(
             key,
@@ -505,6 +495,27 @@ def _ocr_lines(image) -> list[dict]:
         )
     result.sort(key=lambda row: (row["top"], row["left"]))
     return result
+
+
+def _ocr_lines(image) -> list[dict]:
+    """OCR word boxes grouped into lines. Requires the optional Tesseract CLI."""
+    exe = _tesseract_exe()
+    if not exe:
+        return []
+    try:
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        done = subprocess.run(
+            [exe, "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
+            input=buffer.getvalue(),
+            capture_output=True,
+            timeout=30,
+        )
+    except Exception:
+        return []
+    if done.returncode != 0:
+        return []
+    return _parse_ocr_tsv(done.stdout.decode("utf-8", errors="replace"))
 
 
 def _ocr_matches(text: str, image, rect: tuple[int, int, int, int], exact: bool) -> list[dict]:
@@ -2969,12 +2980,6 @@ def find_text(
         return f"failed: {exc}"
     matches = _ocr_matches(needle, shot, rect, exact)[: max(1, min(int(max_results), 100))]
     if not matches:
-        if os.environ.get("COMPUTER_USE_DEBUG_OCR"):
-            buffer = io.BytesIO()
-            shot.save(buffer, format="PNG")
-            return (f"no text matching {text!r} found in {label} "
-                    f"[debug raw={_ocr(buffer.getvalue())!r} lines={_ocr_lines(shot)!r} "
-                    f"size={shot.size} rect={rect}]")
         return f"no text matching {text!r} found in {label}"
     lines = [f"found {len(matches)} match(es) for {text!r} in {label}:"]
     for index, match in enumerate(matches):

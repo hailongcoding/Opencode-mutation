@@ -149,6 +149,21 @@ def check_server_module(temp_dir: str) -> None:
     except Exception as exc:  # noqa: BLE001
         ok, detail = False, f"{type(exc).__name__}: {exc}"
     record("snapshot result serializes image + text", ok, detail)
+    header = ("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop"
+              "\twidth\theight\tconf\ttext")
+    tsv = "\n".join([
+        header,
+        "5\t1\t1\t1\t1\t1\t10\t10\t90\t20\t12\t[/SELFTEST",
+        "5\t1\t1\t1\t1\t2\t105\t10\t60\t20\t91\tLINUX",
+        "5\t1\t1\t1\t1\t3\t170\t10\t40\t20\t4\t132d4b",
+        "4\t1\t1\t1\t1\t0\t10\t10\t200\t20\t-1\t",
+    ])
+    parsed = module._parse_ocr_tsv(tsv)
+    record("Low-confidence OCR words stay searchable",
+           len(parsed) == 1
+           and parsed[0]["text"] == "[/SELFTEST LINUX 132d4b"
+           and parsed[0]["confidence"] == 4.0,
+           str(parsed)[:140])
 
 
 def check_server_processes(temp_dir: str) -> None:
@@ -425,7 +440,6 @@ async def check_live() -> None:
     env = dict(os.environ)
     env["COMPUTER_USE_SESSION_TOKEN"] = "selftest-live"
     env["COMPUTER_USE_PARENT_PID"] = str(os.getpid())
-    env["COMPUTER_USE_DEBUG_OCR"] = "1"
     env.pop("COMPUTER_USE_READ_ONLY", None)
     params = StdioServerParameters(command=sys.executable, args=[str(SERVER)], env=env)
 
