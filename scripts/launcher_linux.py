@@ -812,7 +812,9 @@ def install_opencode(tools: Path = TOOLS) -> str:
     base = f"https://github.com/anomalyco/opencode/releases/download/v{version}"
     write_step(f"Downloading OpenCode v{version} (~{125 if arch == 'x64' else 80} MB, one time)...")
     archive = tools / "downloads" / asset
-    ul.download_file(f"{base}/{asset}", str(archive))
+    # Large release asset: allow slow links (the 125 MB x64 archive was observed
+    # at ~300 KB/s; a fixed 180 s limit aborts such downloads part-way).
+    ul.download_file(f"{base}/{asset}", str(archive), timeout=600)
     expected = ul.get_sum_for_asset(f"{base}/SHA256SUMS", asset)
     if expected:
         actual = _sha256_of(str(archive))
@@ -883,7 +885,7 @@ def install_uv(tools: Path = TOOLS) -> str:
     base = f"https://github.com/astral-sh/uv/releases/download/{version}"
     write_step(f"Downloading uv v{version} (~25 MB, one time)...")
     archive = tools / "downloads" / asset
-    ul.download_file(f"{base}/{asset}", str(archive))
+    ul.download_file(f"{base}/{asset}", str(archive), timeout=300)
     sums = _remote_text(f"{base}/{asset}.sha256")
     if sums:
         expected = sums.strip().split()[0] if sums.strip() else ""
@@ -987,6 +989,11 @@ def _runtime_env() -> dict:
     env = dict(os.environ)
     env["UV_PYTHON_INSTALL_DIR"] = str(TOOLS / "python")
     env["UV_CACHE_DIR"] = str(TOOLS / "uv-cache")
+    # Install one package at a time. uv's parallel copy phase intermittently
+    # fails with ENOMEM inside WSL1 (observed as "failed to copy file ...
+    # Cannot allocate memory"); serial installs complete reliably and the
+    # dependency set is small.
+    env["UV_CONCURRENT_INSTALLS"] = "1"
     return env
 
 
@@ -1101,7 +1108,16 @@ def ensure_runtime(uv: str | None, reinstall: bool = False, venv: Path = VENV,
             write_warn("The existing runtime does not run here (copied from another machine?). Rebuilding it.")
             shutil.rmtree(venv, ignore_errors=True)
         new_runtime(uv, venv, venv_py)
-        _install_packages(uv, venv_py, label="Installing MCP server dependencies...")
+        try:
+            _install_packages(uv, venv_py, label="Installing MCP server dependencies...")
+        except Exception as exc:  # noqa: BLE001
+            # WSL1 occasionally returns ENOMEM from one uv copy; the cache is
+            # already populated, so one retry almost always succeeds.
+            write_warn(f"Dependency install failed ({exc}); retrying once...")
+            try:
+                _install_packages(uv, venv_py, label="Retrying MCP server dependency install...")
+            except Exception as retry_exc:  # noqa: BLE001
+                fail(f"Could not install the MCP server dependencies: {retry_exc}")
         ok, error_text = test_runtime(venv_py)
         if not ok:
             show_runtime_error(error_text)

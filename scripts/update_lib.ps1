@@ -540,6 +540,54 @@ function Invoke-UpdatePlan {
 }
 
 # ------------------------------------------------------------------ release bundle
+function Set-ReleaseZipUnixPermissions {
+    param([string]$ZipPath)
+    # .NET's ZipArchive marks every entry as MS-DOS on Windows, even when
+    # ExternalAttributes holds a Unix mode. Info-ZIP unzip on Linux then ignores
+    # the mode and extracts Computer-Use.sh without its executable bit. Rewrite
+    # only the central directory metadata in place (sizes and offsets are
+    # unchanged, so all hashes remain valid): origin = Unix, regular files 0644,
+    # shell scripts 0755.
+    $bytes = [IO.File]::ReadAllBytes($ZipPath)
+    $minimum = [Math]::Max(0, $bytes.Length - 65557)
+    $eocd = -1
+    for ($i = $bytes.Length - 22; $i -ge $minimum; $i--) {
+        if ($bytes[$i] -eq 0x50 -and $bytes[$i + 1] -eq 0x4B -and
+            $bytes[$i + 2] -eq 0x05 -and $bytes[$i + 3] -eq 0x06) {
+            $eocd = $i
+            break
+        }
+    }
+    if ($eocd -lt 0) { throw "Release zip has no end-of-central-directory record." }
+    $count = [int][BitConverter]::ToUInt16($bytes, $eocd + 10)
+    $offset = [long][BitConverter]::ToUInt32($bytes, $eocd + 16)
+    for ($n = 0; $n -lt $count; $n++) {
+        if ($offset + 46 -gt $bytes.Length -or
+            $bytes[$offset] -ne 0x50 -or $bytes[$offset + 1] -ne 0x4B -or
+            $bytes[$offset + 2] -ne 0x01 -or $bytes[$offset + 3] -ne 0x02) {
+            throw "Release zip central directory entry $n is invalid."
+        }
+        $nameLength = [int][BitConverter]::ToUInt16($bytes, $offset + 28)
+        $extraLength = [int][BitConverter]::ToUInt16($bytes, $offset + 30)
+        $commentLength = [int][BitConverter]::ToUInt16($bytes, $offset + 32)
+        if ($offset + 46 + $nameLength -gt $bytes.Length) {
+            throw "Release zip central directory entry $n is truncated."
+        }
+        $name = [Text.Encoding]::UTF8.GetString($bytes, [int]$offset + 46, $nameLength)
+        $bytes[$offset + 5] = 3   # version made by: host OS = Unix
+        $mode = if ($name -match '\.sh$') {
+            [Convert]::ToUInt16("100755", 8)
+        } else {
+            [Convert]::ToUInt16("100644", 8)
+        }
+        $bytes[$offset + 38] = 0  # no MS-DOS attributes in the low word
+        $bytes[$offset + 39] = 0
+        [BitConverter]::GetBytes([uint16]$mode).CopyTo($bytes, [int]$offset + 40)
+        $offset += 46 + $nameLength + $extraLength + $commentLength
+    }
+    [IO.File]::WriteAllBytes($ZipPath, $bytes)
+}
+
 function New-ReleaseBundle {
     param(
         [string]$Root,
@@ -563,22 +611,23 @@ function New-ReleaseBundle {
     $zipPath = Join-Path $OutputDir $zipName
     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
 
-    Add-Type -AssemblyName System.IO.Compression
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # PowerShell 5.1 needs these assemblies explicitly; PowerShell 7 (used by
+    # CI on Linux and by pwsh users) may not provide every assembly name.
+    foreach ($assembly in @("System.IO.Compression",
+                            "System.IO.Compression.FileSystem",
+                            "System.IO.Compression.ZipFile")) {
+        try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch {}
+    }
     $archive = [IO.Compression.ZipFile]::Open(
         $zipPath, [IO.Compression.ZipArchiveMode]::Create
     )
     try {
         foreach ($rel in $manifest.files.Keys) {
             $full = Join-Path $Root ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
-            $entry = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $archive, $full, $rel,
                 [IO.Compression.CompressionLevel]::Optimal
-            )
-            if ($rel -eq "Computer-Use.sh") {
-                # Unix mode 100755 so unzip on Linux keeps the launcher executable.
-                $entry.ExternalAttributes = ([Convert]::ToInt32("100755", 8) -shl 16)
-            }
+            ) | Out-Null
         }
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $archive, $manifestPath, "manifest.json",
@@ -587,6 +636,7 @@ function New-ReleaseBundle {
     } finally {
         $archive.Dispose()
     }
+    Set-ReleaseZipUnixPermissions -ZipPath $zipPath
 
     $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumsPath = Join-Path $OutputDir "SHA256SUMS"

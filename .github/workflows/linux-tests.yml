@@ -32,6 +32,32 @@ jobs:
             xfonts-base fonts-dejavu-core
           command -v xmessage xterm xclip tesseract openbox
 
+      - name: Release zip keeps Linux executable bit
+        run: |
+          set -e
+          rm -rf /tmp/release-src /tmp/release-out /tmp/release-extract
+          mkdir -p /tmp/release-src /tmp/release-extract
+          git archive HEAD | tar -x -C /tmp/release-src
+          pwsh -NoProfile -Command '
+            . /tmp/release-src/scripts/update_lib.ps1
+            $bundle = New-ReleaseBundle -Root /tmp/release-src -Version 0.0.0-test -Repo test/repo -OutputDir /tmp/release-out
+            Write-Host ("zip=" + $bundle.Zip)
+          '
+          unzip -q /tmp/release-out/computer-use-0.0.0-test.zip -d /tmp/release-extract
+          test -x /tmp/release-extract/Computer-Use.sh
+          test ! -x /tmp/release-extract/README.md
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile('/tmp/release-out/computer-use-0.0.0-test.zip')
+          for info in z.infolist():
+              assert info.create_system == 3, (info.filename, info.create_system)
+          modes = {i.filename: (i.external_attr >> 16) & 0o7777 for i in z.infolist()}
+          assert modes['Computer-Use.sh'] == 0o755, modes
+          assert modes['README.md'] == 0o644, modes
+          assert not any(i.filename.startswith('/') for i in z.infolist())
+          print('release zip Unix modes OK:', len(z.infolist()), 'entries')
+          PY
+
       - name: Launcher self-test with live X11 desktop (Xvfb + openbox)
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" bash -c '

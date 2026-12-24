@@ -401,6 +401,7 @@ try {
     Write-TextFile (Join-Path $bundleRoot "README.md") "# bundle`n"
     Write-TextFile (Join-Path $bundleRoot "VERSION") "0.1.0`n"
     Write-TextFile (Join-Path $bundleRoot "scripts\a.ps1") "Write-Host 'a'`n"
+    Write-TextFile (Join-Path $bundleRoot "Computer-Use.sh") "#!/usr/bin/env bash`necho hi`n"
     Invoke-Git $bundleRoot @("init", "--initial-branch=main") | Out-Null
     Invoke-Git $bundleRoot @("config", "user.email", "selftest@example.invalid") | Out-Null
     Invoke-Git $bundleRoot @("config", "user.name", "Update Selftest") | Out-Null
@@ -415,7 +416,7 @@ try {
         (Get-Content (Join-Path $bundleRoot "VERSION") -Raw).Trim() -eq "0.1.0"
     )
     Check "release manifest count" (
-        (Read-UpdateManifest $bundle.Manifest).files.Count -eq 3
+        (Read-UpdateManifest $bundle.Manifest).files.Count -eq 4
     )
     Check "release checksum written" (
         (Get-Content $bundle.Sums -Raw) -match [regex]::Escape($bundle.Sha256)
@@ -431,6 +432,39 @@ try {
     Check "release manifest excludes itself" (
         -not (Read-UpdateManifest $bundle.Manifest).files.ContainsKey("manifest.json")
     )
+    # Info-ZIP unzip on Linux only applies Unix file modes when the central
+    # directory says the entry came from Unix. Verify the raw central directory.
+    $zipBytes = [IO.File]::ReadAllBytes($bundle.Zip)
+    $cdEocd = -1
+    for ($i = $zipBytes.Length - 22; $i -ge 0; $i--) {
+        if ($zipBytes[$i] -eq 0x50 -and $zipBytes[$i + 1] -eq 0x4B -and
+            $zipBytes[$i + 2] -eq 0x05 -and $zipBytes[$i + 3] -eq 0x06) {
+            $cdEocd = $i
+            break
+        }
+    }
+    $cdCount = [int][BitConverter]::ToUInt16($zipBytes, $cdEocd + 10)
+    $cdOffset = [int][BitConverter]::ToUInt32($zipBytes, $cdEocd + 16)
+    $zipOrigins = @{}
+    $zipModes = @{}
+    for ($i = 0; $i -lt $cdCount; $i++) {
+        $nameLen = [int][BitConverter]::ToUInt16($zipBytes, $cdOffset + 28)
+        $extraLen = [int][BitConverter]::ToUInt16($zipBytes, $cdOffset + 30)
+        $commentLen = [int][BitConverter]::ToUInt16($zipBytes, $cdOffset + 32)
+        $entryName = [Text.Encoding]::UTF8.GetString($zipBytes, $cdOffset + 46, $nameLen)
+        $zipOrigins[$entryName] = [int]$zipBytes[$cdOffset + 5]
+        $zipModes[$entryName] = [uint16][BitConverter]::ToUInt16($zipBytes, $cdOffset + 40)
+        $cdOffset += 46 + $nameLen + $extraLen + $commentLen
+    }
+    Check "release zip marks every entry as Unix" (
+        $cdCount -eq 5 -and @($zipOrigins.Values | Where-Object { $_ -ne 3 }).Count -eq 0
+    ) ("origins=" + (($zipOrigins.Values | Sort-Object -Unique) -join ","))
+    Check "release zip sets executable and regular file modes" (
+        $zipModes["Computer-Use.sh"] -eq [Convert]::ToInt32("100755", 8) -and
+        $zipModes["README.md"] -eq [Convert]::ToInt32("100644", 8) -and
+        $zipModes["scripts/a.ps1"] -eq [Convert]::ToInt32("100644", 8) -and
+        $zipModes["manifest.json"] -eq [Convert]::ToInt32("100644", 8)
+    ) ("Computer-Use.sh=" + $zipModes["Computer-Use.sh"] + " README.md=" + $zipModes["README.md"])
 
     # Binary files hash raw bytes; CRLF inside them is data, not line endings.
     $binDir = Join-Path $base "binary"
