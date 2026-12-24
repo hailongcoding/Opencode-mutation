@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from typing import Any
 
 SESSION_ENV = "COMPUTER_USE_SESSION_TOKEN"
 PARENT_ENV = "COMPUTER_USE_PARENT_PID"
@@ -3333,7 +3334,7 @@ def snapshot(
     screenshot: bool = True,
     max_width: int = 1280,
     annotate: bool = True,
-) -> list | str:
+) -> Any:
     """One-call look: window summary + optional screenshot (no accessibility tree on Linux).
 
     This preferred first call returns the window geometry/state, saved knowledge

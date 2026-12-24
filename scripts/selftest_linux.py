@@ -136,6 +136,19 @@ def check_server_module(temp_dir: str) -> None:
                 "find_text", "Ctrl+Alt+F12", "accuracy" if False else "accessibility tree")
     missing = [item for item in required if item.casefold() not in instructions.casefold()]
     record("Server instructions cover Linux backend", not missing, ", ".join(missing))
+    # Mixed image/text results must use FastMCP's content conversion, not a
+    # structured-output schema (which cannot serialize the Image helper).
+    try:
+        tool = module.mcp._tool_manager.get_tool("snapshot")
+        converted = tool.fn_metadata.convert_result(
+            [module.MCPImage(data=b"png", format="png"), "summary"]
+        )
+        kinds = [type(item).__name__ for item in converted]
+        ok = tool.output_schema is None and kinds == ["ImageContent", "TextContent"]
+        detail = f"schema={tool.output_schema is not None} kinds={kinds}"
+    except Exception as exc:  # noqa: BLE001
+        ok, detail = False, f"{type(exc).__name__}: {exc}"
+    record("snapshot result serializes image + text", ok, detail)
 
 
 def check_server_processes(temp_dir: str) -> None:
