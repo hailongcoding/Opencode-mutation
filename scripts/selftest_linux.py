@@ -577,6 +577,9 @@ async def check_live() -> None:
                         if text.startswith("found "):
                             break
                         await asyncio.sleep(0.3)
+                    if not text.startswith("found "):
+                        diag, _ = await call("explore", {"window": msg_title})
+                        print("[debug] xmessage explore after activate:", repr(diag), flush=True)
                     record("Live find_text finds xmessage text",
                            text.startswith("found ") and "SELFTEST" in text, text.splitlines()[0][:140])
 
