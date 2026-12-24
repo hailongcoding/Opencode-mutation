@@ -570,7 +570,13 @@ async def check_live() -> None:
                     record("Live wait_for_window finds an existing window",
                            text.startswith("appeared after") and msg_title in text, text[:140])
 
-                    text, _ = await call("find_text", {"text": "SELFTEST", "window": msg_title})
+                    text = ""
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline:
+                        text, _ = await call("find_text", {"text": "SELFTEST", "window": msg_title})
+                        if text.startswith("found "):
+                            break
+                        await asyncio.sleep(0.3)
                     record("Live find_text finds xmessage text",
                            text.startswith("found ") and "SELFTEST" in text, text.splitlines()[0][:140])
 
@@ -583,7 +589,13 @@ async def check_live() -> None:
                            "probe image" in text and "cursor: not exposed" in text
                            and "no accessibility element" in text, text.splitlines()[0][:120])
 
-                    text, _ = await call("click_text", {"text": "CONTINUE", "window": msg_title})
+                    text = ""
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline:
+                        text, _ = await call("click_text", {"text": "CONTINUE", "window": msg_title})
+                        if text.startswith("clicked text "):
+                            break
+                        await asyncio.sleep(0.3)
                     record("Live click_text clicks xmessage button",
                            text.startswith("clicked text ") and "CONTINUE" in text, text[:160])
                     text, _ = await call("wait_for_window", {"title": msg_title, "state": "close", "timeout": 6})
