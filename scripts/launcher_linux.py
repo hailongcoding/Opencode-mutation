@@ -86,8 +86,8 @@ REPO_SLUG = "hailongcoding/Opencode-mutation"
 # only when you are prepared to re-test the whole stack.
 OPENCODE_VERSION = "2.3.2"
 UV_VERSION = "0.11.28"
-RUNTIME_PACKAGES = ["mcp>=1.10,<2", "pillow", "python-xlib", "mss"]
-RUNTIME_IMPORT_CHECK = "import mcp.server.fastmcp, PIL, Xlib"
+RUNTIME_PACKAGES = ["mcp>=1.10,<2", "pillow", "python-xlib", "mss", "jeepney>=0.8"]
+RUNTIME_IMPORT_CHECK = "import mcp.server.fastmcp, PIL, Xlib, jeepney"
 
 # ------------------------------------------------------------------ console
 
@@ -1543,7 +1543,7 @@ def parse_arguments(argv: list[str], env: dict | None = None) -> dict:
     flags = {
         "reinstall": False, "selftest": False, "prepare_vendor": False,
         "read_only": False, "no_update": False, "print_config": False,
-        "status": False,
+        "status": False, "doctor": False,
     }
     read_only = bool(re.match(r"^(1|true|yes|on)$", str(env.get("COMPUTER_USE_READ_ONLY", "")).lower()))
     flags["read_only"] = read_only
@@ -1560,6 +1560,8 @@ def parse_arguments(argv: list[str], env: dict | None = None) -> dict:
             flags["no_update"] = True
         elif low in {"--status", "-status"}:
             flags["status"] = True
+        elif low in {"--doctor", "-doctor"}:
+            flags["doctor"] = True
         elif low in {"--reinstall", "-reinstall"}:
             flags["reinstall"] = True
         elif low in {"--selftest", "--self-test", "-selftest"}:
@@ -1599,6 +1601,18 @@ def main(argv: list[str] | None = None) -> int:
     if opts["status"]:
         show_launcher_status(no_update_mode)
         return 0
+
+    if opts["doctor"]:
+        # Diagnostic: print the server's JSON doctor report to stdout with no
+        # launcher banner, no update check and no session token required.
+        TOOLS.mkdir(parents=True, exist_ok=True)
+        uv = resolve_uv(ROOT, TOOLS)
+        ensure_runtime(uv, reinstall=False, venv=VENV, venv_py=VENV_PY)
+        env = dict(os.environ)
+        for key in ("COMPUTER_USE_SESSION_TOKEN", "COMPUTER_USE_PARENT_PID",
+                    "COMPUTER_USE_READ_ONLY"):
+            env.pop(key, None)
+        return run_external([str(VENV_PY), str(SERVER_SCRIPT), "--doctor"], env=env)
 
     show_launcher_header()
     if not no_update_mode:

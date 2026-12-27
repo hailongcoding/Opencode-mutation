@@ -1328,8 +1328,10 @@ async def main() -> int:
                     dialog_open = dialog_waited.startswith("appeared after")
                     record("file dialog opened", dialog_open, dialog_waited[:90])
                     if dialog_open:
+                        # Compare against the canonical long path: TEMP may be an 8.3
+                        # short path while the common dialog returns the expanded one.
                         target_file = os.path.join(
-                            tempfile.gettempdir(),
+                            os.path.realpath(tempfile.gettempdir()),
                             f"opencode-file-{uuid.uuid4().hex[:8]}.txt",
                         )
                         filled, _ = await call(
@@ -1360,7 +1362,7 @@ async def main() -> int:
                     record("save dialog opened", save_open, save_waited[:90])
                     if save_open:
                         save_target = os.path.join(
-                            tempfile.gettempdir(),
+                            os.path.realpath(tempfile.gettempdir()),
                             f"opencode-save-{uuid.uuid4().hex[:8]}.txt",
                         )
                         save_filled, _ = await call(

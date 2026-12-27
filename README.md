@@ -45,12 +45,19 @@ then act on them by id/name instead of guessing pixels.
 | `wait_for_window`, `wait_for_element`, `wait_for_idle`, `wait_for_change` | Wait for a window to appear/close, an element to appear/close/become enabled/disabled, the UI tree to stop changing, or pixels in a window to change — no fixed sleeps |
 | `wait`, `launch` | Explicit delay when needed; launch apps with arguments and wait for the new window (not an older window with the same title) |
 | `pause`, `release_all` | Freeze automation and release every held key/mouse button; `pause` is also available on the **Ctrl+Alt+F12** hotkey |
-| `runtime_status` | Native readiness: screen/monitors, active window, screenshot mapping, OCR, launcher lease, read-only state, pause state, desktop lock/UAC, DPI, held input, audit log and health checks |
+| `runtime_status` | Native readiness: screen/monitors, active window, screenshot mapping, OCR, launcher lease, read-only state, pause state, desktop lock/UAC, DPI, held input, audit log, backend/input/capture source, bounded-hold state, doctor report and health checks |
+
+The same 46-tool contract is implemented natively on Linux (`scripts/computer_use_mcp_linux.py`):
+a pure-D-Bus AT-SPI2 accessibility tree for the element tools, EWMH/Xlib for
+X11/XWayland windows and input, and native Wayland helpers (`wtype`, `dotool`/
+`ydotool`, `swaymsg`/`hyprctl`, `grim`/`gnome-screenshot`/`spectacle`) when
+running without XWayland. See **Linux: `Computer-Use.sh`** below for the exact
+matrix and the optional system packages.
 
 Controls are matched by **accessible name, stable automation id, or `eN` id**, so a
 field whose visible label differs from its automation id can still be targeted
-directly. `explore` is the cheapest way to orient yourself; it observes, it does
-not choose. `snapshot(annotate=true)` is useful when the model needs to reason
+directly. On Linux matches use accessible name/role (and `eN` id). `explore` is
+the cheapest way to orient yourself; it observes, it does not choose. `snapshot(annotate=true)` is useful when the model needs to reason
 about spatial layout.
 
 Multi-monitor is handled natively: `screen_info` shows the physical layout
@@ -150,17 +157,20 @@ runtime layout and guarantees:
   0.11.28, x64 or arm64, glibc or musl) into `.runtime/tools`, verifies
   published SHA-256 checksums, and extracts them with Python's `tarfile`.
 - Uses uv to create a private uv-managed Python 3.12 in `.runtime/tools/python`
-  and an isolated `.runtime/venv` with `mcp>=1.10,<2`, `pillow`, `python-xlib`
-  and `mss`. Nothing is installed system-wide and no root or sudo is needed.
+  and an isolated `.runtime/venv` with `mcp>=1.10,<2`, `pillow`, `python-xlib`,
+  `mss` and `jeepney>=0.8` (a pure-Python D-Bus client for AT-SPI2). Nothing is
+  installed system-wide and no root or sudo is needed.
 - Injects the same session-only `computer` MCP server
   (`scripts/computer_use_mcp_linux.py`), agent guide, session token and
   launcher-PID lease through `OPENCODE_CONFIG_CONTENT`, then runs
   `opencode --standalone [Directory] ...` from the project folder.
 - Supports the same modes as the Windows launcher:
   `--read-only`, `--no-update`, `--reinstall`, `--selftest`, `--prepare-vendor`,
-  `--print-config`, `--status`, `--directory PATH` / `--directory=PATH` (and
-  the Windows-style `-ReadOnly`, `-NoUpdate`, `-Reinstall`, `-SelfTest`,
-  `-PrintConfig`, `-Status`, `-PrepareVendor`, `-Directory PATH` aliases).
+  `--print-config`, `--status`, `--directory PATH` / `--directory=PATH`,
+  `--doctor` (prints the server's native capability JSON) (and the
+  Windows-style `-ReadOnly`, `-NoUpdate`, `-Reinstall`, `-SelfTest`,
+  `-PrintConfig`, `-Status`, `-PrepareVendor`, `-Directory PATH`, `-Doctor`
+  aliases).
 - Pair mode (`./Computer-Use.sh pair ...`) attaches the Linux MCP server to
   OpenCode's background service at runtime for the launch folder only, exactly
   like `Computer-Use.cmd pair` (including `COMPUTER_USE_PAIR_HOLD_SECONDS`).
@@ -173,7 +183,7 @@ runtime layout and guarantees:
   `.runtime/backup/local-modifications/<timestamp>/`.
 
 ```bash
-# run from a terminal inside a graphical X11 or XWayland session
+# run from a terminal inside a graphical X11 or Wayland session
 ./Computer-Use.sh
 
 # open a specific project folder, or pass normal opencode flags through
@@ -184,23 +194,49 @@ runtime layout and guarantees:
 ./Computer-Use.sh --no-update
 ./Computer-Use.sh --status
 ./Computer-Use.sh --selftest
+
+# print native backend readiness as JSON (no token needed)
+./Computer-Use.sh --no-update --doctor
 ```
 
 Linux requirements and limits:
 
-- **Display:** an X11 session, or a Wayland session with XWayland. The Linux
-  backend drives the desktop through the X11 XTEST extension and reads windows
-  with EWMH/Xlib (`python-xlib`), and takes screenshots with `mss` or the X11
-  root window. Native Wayland windows that never talk to XWayland are not
-  visible or controllable.
-- **No accessibility tree:** AT-SPI is not required and not used. The 46 tools
-  have the same names/signatures as the Windows server, but the element-level
-  tools (`ui_tree`, `find_elements`, `click_element`, `invoke_element`,
-  `set_element_text`, `read_element`, `drag_element`, `read_table`, `menu`,
-  `file_dialog`, ...) return an explanation. `explore`/`snapshot` fall back to
-  window/EWMH details, saved `knowledge` notes, a screenshot and optional OCR;
-  use `list_windows`, `screenshot`, `click`, `type_text`, `press_keys`, `drag`
-  and `scroll` for direct control.
+- **Native accessibility tree (AT-SPI2).** The Linux server is a real
+  element-level backend, not just pixels: it speaks AT-SPI2 over D-Bus through
+  the pure-Python `jeepney` client (no PyGObject/GTK install required) and
+  drives GTK/Qt/Electron/Firefox/Chromium windows with the same element tools
+  as Windows - `explore`, `snapshot`, `ui_tree`, `find_elements`,
+  `click_element`, `invoke_element`, `set_element_text`, `read_element`,
+  `get_element_state`, `select_element`, `drag_element`, `scroll_into_view`,
+  `read_table`, `menu`, `file_dialog`, `wait_for_element`, `highlight_element`.
+  `eN` ids come from the latest observation; stale ids, vanished controls and
+  an unreachable accessibility bus return structured refusals
+  (`REFUSED[stale_target]`, `REFUSED[atspi_unavailable]`) instead of guessing.
+  Password fields are never read or written by element tools. Sessions that
+  cannot use AT-SPI (e.g. a headless shell, `COMPUTER_USE_NO_ATSPI=1`) degrade
+  cleanly: `explore`/`snapshot` fall back to window details, `knowledge`,
+  screenshots and optional OCR, and pixel tools stay available.
+- **Backends, chosen automatically and reported in `explore`,
+  `runtime_status` and `--doctor`:** `x11` (XTEST `python-xlib` + EWMH, plus
+  `mss`/Xlib capture), `xwayland` (same input/capture against XWayland
+  windows), or `wayland-native` (compositor helpers below). Force the native
+  paths with `COMPUTER_USE_WAYLAND_INPUT=1` / `COMPUTER_USE_WAYLAND_CAPTURE=1`.
+- **Native Wayland helpers (optional, never installed by the launcher):**
+  `wtype` for typing/text, `dotool` or `ydotool` for keys, pointer movement
+  and mouse buttons, `swaymsg` or `hyprctl` for window list/focus/actions,
+  and `grim`, `gnome-screenshot` or `spectacle` for capture (native output
+  cropping is applied to the requested region). Missing helpers produce
+  structured `REFUSED[wayland_*]` results with the install hint instead of
+  silent no-ops. On native Wayland the Ctrl+Alt+F12 pause hotkey is not armed
+  (there is no X11 root window to grab); the `pause` tool works.
+- **Bounded holds on every backend.** `hold_key`, `key_down`,
+  `mouse_button(down)` and `drag` arm a watchdog: if a hold is never released
+  it auto-releases at `COMPUTER_USE_HOLD_SECONDS` (default 20 s), capped by
+  `COMPUTER_USE_HOLD_MAX_SECONDS` (default 60 s), logs
+  `hold deadline reached; auto-released ...` and is visible as `hold` in
+  `runtime_status`. Re-arming extends the deadline up to the cap. Native
+  Wayland pointer holds and long `hold_key` need `dotool`; `ydotool` alone is
+  refused with `REFUSED[wayland_hold_unavailable]`.
 - **Desktop tools (optional, never installed by the launcher):** `tesseract`
   for local OCR (`find_text`, `click_text`, `screenshot(ocr=true)`), and one of
   `wl-clipboard` (`wl-copy`/`wl-paste`), `xclip` or `xsel` for clipboard
@@ -211,17 +247,22 @@ Linux requirements and limits:
   some display managers may restrict access; run the launcher from the same
   graphical session that owns the display. GNOME/KDE global hotkeys may need
   the desktop to allow the root-window grab used for **Ctrl+Alt+F12**; the
-  `pause` tool always works.
+  `pause` tool always works. X11/XWayland cannot isolate apps from each other
+  (see `SECURITY.md`).
 - **Python:** `python3` must exist on the machine to start the shell
   bootstrap. The runtime itself is private and pinned (Python 3.12 via uv);
   package names on Debian/Ubuntu are usually `python3`, and optional desktop
-  helpers are `python3-xlib`, `tesseract-ocr`, `xclip`/`xsel`,
-  `wl-clipboard`, but the launcher installs the Python packages itself into
-  `.runtime/venv`.
+  helpers are `tesseract-ocr`, `xclip`/`xsel`, `wl-clipboard`, `wtype`,
+  `dotool`, `grim`, `at-spi2-core`, but the launcher installs the Python
+  packages itself into `.runtime/venv`.
 - **Preserved vendor binaries:** `./Computer-Use.sh --prepare-vendor` copies the
   pinned Linux `opencode` and `uv` binaries into `vendor/opencode/opencode` and
   `vendor/uv/uv` (the Windows `.exe` names are separate; do not copy vendor
   between OSes).
+- **Diagnostics:** `./Computer-Use.sh --doctor` and `runtime_status` report
+  the selected backend, input method, capture source, X11/XTEST, Wayland
+  display and tools, AT-SPI bus availability, clipboard, OCR and hold settings.
+  Use them first when a call behaves unexpectedly.
 
 ### Startup countdown
 
@@ -572,6 +613,11 @@ background process after detach.
   still exposes the screen and clipboard. It is a guardrail, not a sandbox.
 - `invoke_element` acts through UI Automation without moving the pointer, but it is
   still a real action. Read the target name before clicking something destructive.
+- On Linux, AT-SPI password fields are never read or written by element tools
+  (`read_element` returns `value_redacted: true`, `set_element_text` refuses).
+  Holds are bounded and auto-released by a watchdog (see the Linux hold settings),
+  and missing Wayland helpers fail with `REFUSED[wayland_*]` instead of guessing.
+  Details and the full threat model are in [`SECURITY.md`](SECURITY.md).
 - Prefer `snapshot`/`click_element`/`set_element_text` over blind pixel clicks.
   When an app exposes no accessibility tree, fall back to a screenshot.
 - The server can run arbitrary GUI actions as your user; treat every session like
@@ -620,6 +666,11 @@ background process after detach.
 | `focus_window` says Windows kept another window in front | Retries and the AttachThreadInput workaround are already applied; if it still fails, click the window once by hand. Windows also forbids a background app from stealing focus from a foreground one |
 | Clipboard says "another app is holding it" | A clipboard manager is mid-write; the tool retries, then falls back to PowerShell. Try again |
 | A window is missing from `list_windows` | It is filtered only when it has no title or zero area. Look for the `[off-screen]` marker — `focus_window` moves such a window back onto the primary display |
+| Linux: element tools return `REFUSED[atspi_unavailable]` | No accessibility bus is reachable for this session. Check `./Computer-Use.sh --doctor` (`atspi.available`); run from the graphical session (AT-SPI bus enabled by the desktop), install `at-spi2-core`, or unset `COMPUTER_USE_NO_ATSPI`. Until then use `screenshot`/`click`/`type_text`/`press_keys` |
+| Linux: `REFUSED[stale_target]` | The `eN` id came from an older observation or the control vanished. Call `explore`/`ui_tree`/`snapshot` again and retry with the fresh id or the accessible name |
+| Linux: `REFUSED[wayland_keyboard_unavailable]` / `wayland_hold_unavailable` | Running without XWayland and the helper is missing. Install `wtype` (typing), `dotool`/`ydotool` (keys, pointer; `dotool` for holds) or run under X11/XWayland; `--doctor` lists what was detected |
+| Linux: `hold` shows active or input seems stuck | Holds auto-release at their deadline (`COMPUTER_USE_HOLD_SECONDS`, default 20 s; cap `COMPUTER_USE_HOLD_MAX_SECONDS`, default 60 s) and log `auto-released`. Call `release_all` for an immediate release |
+| Linux: screenshots fail or are blank on native Wayland | Set `COMPUTER_USE_WAYLAND_CAPTURE=1` and install `grim`, `gnome-screenshot` or `spectacle`; `--doctor` shows the chosen `capture_source` |
 | Need a clean slate | Delete `.runtime\` and run again (keeps `vendor\`) |
 
 Logs from the MCP server sessions land in `.runtime\logs\sessions.log`; the
@@ -654,18 +705,25 @@ Linux additions:
 
 ```text
 Computer-Use.sh                    <- Linux launcher bootstrap (bash)
-scripts\launcher_linux.py          <- Linux launcher (stdlib-only Python; mirrors Start-ComputerUse.ps1)
+LICENSE                            <- MIT license
+SECURITY.md                        <- threat model and reporting policy
+scripts/launcher_linux.py          <- Linux launcher (stdlib-only Python; mirrors Start-ComputerUse.ps1)
 scripts\update_lib_linux.py        <- Linux updater/manifest helpers (mirrors update_lib.ps1)
 scripts\launcher_recover_linux.py  <- Linux self-contained recovery (mirrors Recover-Launcher.ps1)
-scripts\computer_use_mcp_linux.py  <- Linux computer-use MCP server, 46 tools (X11/XWayland via python-xlib)
-scripts\selftest_linux.py          <- --selftest implementation for Linux
+scripts\computer_use_mcp_linux.py  <- Linux computer-use MCP server, 46 tools (AT-SPI2 + Wayland + X11)
+scripts\atspi_linux.py             <- pure-D-Bus AT-SPI2 accessibility client (jeepney)
+scripts\wayland_linux.py           <- native Wayland compositor helpers (wtype/dotool/ydotool/swaymsg/hyprctl/grim)
+scripts\selftest_linux.py          <- --selftest implementation for Linux (offline + live X11)
+scripts\selftest_atspi_linux.py    <- live AT-SPI2 GTK3 fixture self-test (dbus-run-session)
 vendor\opencode\opencode           <- portable Linux OpenCode binary (when prepared on Linux)
 vendor\uv\uv                       <- portable Linux uv binary (when prepared on Linux)
 ```
 
 The vendored OpenCode binary is MIT-licensed and unmodified; version pins are the
 `$script:OpenCodeVersion` / `$script:UvVersion` constants in
-`Start-ComputerUse.ps1` (mirrored in `scripts\launcher_linux.py`).
+`Start-ComputerUse.ps1` (mirrored in `scripts\launcher_linux.py`). This
+launcher's own code is MIT-licensed (see `LICENSE`) and its security boundaries
+are described in `SECURITY.md`.
 
 ## Uninstall
 

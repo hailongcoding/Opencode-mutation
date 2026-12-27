@@ -29,7 +29,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb openbox x11-utils x11-apps xterm xclip tesseract-ocr tesseract-ocr-eng \
-            xfonts-base fonts-dejavu-core
+            xfonts-base fonts-dejavu-core \
+            at-spi2-core gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-gi dbus-x11
           command -v xmessage xterm xclip tesseract openbox
 
       - name: Release zip keeps Linux executable bit
@@ -68,9 +69,27 @@ jobs:
             ./Computer-Use.sh --no-update --selftest
           '
 
-      - name: Launcher status, config preview and portable vendor
+      - name: Live AT-SPI element actions (GTK3 fixture over the accessibility bus)
+        run: |
+          test -x .runtime/venv/bin/python
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash -c '
+            set -e
+            openbox --sm-disable >/tmp/openbox-atspi.log 2>&1 &
+            sleep 2
+            .runtime/venv/bin/python ./scripts/selftest_atspi_linux.py --require
+          '
+
+      - name: Launcher status, doctor, config preview and portable vendor
         run: |
           ./Computer-Use.sh --no-update --status
+          doctor_json="$(./Computer-Use.sh --no-update --doctor)"
+          python3 - "$doctor_json" <<'PY'
+          import json, sys
+          doctor = json.loads(sys.argv[1])
+          assert doctor["backend"] in {"x11", "xwayland", "wayland-native"}, doctor
+          assert "atspi" in doctor and "wayland" in doctor and "hold" in doctor, doctor
+          print("--doctor JSON OK:", doctor["backend"], doctor["atspi"]["available"])
+          PY
           ./Computer-Use.sh --no-update --prepare-vendor
           cfg="$(./Computer-Use.sh --no-update --print-config | tail -n 1)"
           python3 - "$cfg" <<'PY'
@@ -86,5 +105,5 @@ jobs:
       - name: Show logs on failure
         if: failure()
         run: |
-          cat /tmp/openbox.log 2>/dev/null || true
+          cat /tmp/openbox.log /tmp/openbox-atspi.log 2>/dev/null || true
           find .runtime/logs -type f -maxdepth 2 -print -exec tail -n 80 {} \; 2>/dev/null || true

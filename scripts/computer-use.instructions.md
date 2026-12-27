@@ -6,10 +6,11 @@ The goal is the user's outcome, not using a particular tool. Choose the route
 that is most effective, efficient, appropriate, and safe.
 
 The launcher ships two backends with the same 46-tool contract: Windows uses UI
-Automation (`computer_use_mcp.py`), and Linux uses X11/XWayland through XTEST and
-Xlib (`computer_use_mcp_linux.py`). The sections below describe the Windows
-accessibility-tree workflow; on Linux read **Linux backend (X11 / XWayland)** at
-the end for the differences.
+Automation (`computer_use_mcp.py`), and Linux uses native AT-SPI2 accessibility
+plus Wayland helpers, with X11/XWayland through XTEST and Xlib as a fallback
+(`computer_use_mcp_linux.py`). The sections below describe the Windows
+accessibility-tree workflow; on Linux read **Linux backend (AT-SPI2 / Wayland /
+X11)** at the end for the differences.
 
 ## Choose the route
 
@@ -315,29 +316,50 @@ quietly switch without saying why.
   web research, file edits), use the normal coding tools for that part. The
   rule is about GUI work: use the native computer tools, not COM/RPA scripts.
 
-## Linux backend (X11 / XWayland)
+## Linux backend (AT-SPI2 / Wayland / X11)
 
 When the MCP server is the Linux one (`scripts/computer_use_mcp_linux.py`):
 
-- **Input** goes through the X11 XTEST extension (`python-xlib`). It works on
-  X11 and XWayland windows. Native Wayland windows that never connect to XWayland
-  are not visible or controllable; enable XWayland or use X11.
-- **Screenshots** use `mss` when available, else the X11 root window. The
-  coordinate mapping of the last screenshot still applies to clicks/drags.
-- **Windows** come from EWMH (`_NET_CLIENT_LIST`, `_NET_WM_*`, `_NET_ACTIVE_WINDOW`).
-  `list_windows` gives numeric ids usable as `window="hwnd:<id>"`;
-  `focus_window`, `close_window` (EWMH close, never a blind Alt+F4) and
-  `window_action` (activate/minimize/maximize/restore/move/resize) work through
-  Xlib/EWMH.
-- **There is no accessibility tree on this backend.** Element tools (`ui_tree`,
-  `find_elements`, `click_element`, `invoke_element`, `set_element_text`,
-  `read_element`, `get_element_state`, `select_element`, `drag_element`,
-  `read_table`, `menu`, `file_dialog`, `wait_for_element`,
-  `scroll_into_view`, `highlight_element`) return a clear explanation instead
-  of guessing. `explore`, `snapshot` and `ui_tree` fall back to window details,
-  EWMH state, saved `knowledge` notes and an optional OCR readout. Use
-  `explore`/`list_windows` first, then `screenshot` + `click`/`type_text`/
-  `press_keys`/`drag`/`scroll`, verifying with fresh screenshots and receipts.
+- **Accessibility tree is native AT-SPI2** (pure D-Bus via `jeepney`, no
+  PyGObject needed). `explore`, `snapshot`, `ui_tree`, `find_elements` and all
+  element tools work against real GTK/Qt/Electron/Firefox/Chromium apps over the
+  accessibility bus. `eN` ids are cached from the latest observation; a target
+  from an older observation or a vanished control returns
+  `REFUSED[stale_target]`. When no accessibility bus is reachable (e.g.
+  `COMPUTER_USE_NO_ATSPI=1` in a headless shell), element tools return
+  `REFUSED[atspi_unavailable]` and `ui_tree` explains that the tree is
+  unavailable instead of guessing; fall back to screenshots and pixel tools.
+- **Password fields** (`password text` roles) are never read or written by
+  element-level tools; `read_element` reports `value_redacted: true` and
+  `set_element_text` refuses, so the model cannot exfiltrate secrets through
+  the tree. Type into them only if the user asked you to, using keyboard focus.
+- **Backend selection** is reported by `explore`/`runtime_status` as `backend:`
+  (`x11`, `xwayland`, `wayland-native`). Input goes through XTEST on X11 and
+  XWayland, or native Wayland helpers (`wtype` for typing, `dotool`/`ydotool`
+  for keys, pointer and buttons, `swaymsg`/`hyprctl` for window actions) on
+  pure Wayland. Missing helpers produce structured refusals such as
+  `REFUSED[wayland_keyboard_unavailable]` rather than silent no-ops. Set
+  `COMPUTER_USE_WAYLAND_INPUT=1` to force the Wayland path, or
+  `COMPUTER_USE_WAYLAND_CAPTURE=1` to capture with `grim`/`gnome-screenshot`/
+  `spectacle` (native output cropping is applied to the requested region).
+- **Screenshots** use `mss` on X11/XWayland, or the compositor tools above on
+  Wayland. The coordinate mapping of the last screenshot still applies to
+  clicks/drags; `snapshot` can annotate `eN` boxes in red when AT-SPI bounds are
+  available.
+- **Windows** come from EWMH on X11/XWayland or the compositor's window list
+  (`swaymsg`/`hyprctl`) on native Wayland; AT-SPI windows are included with
+  `atspi:<n>` ids when the bus reports them. `list_windows` gives ids usable as
+  `window="hwnd:<id>"`; `focus_window`, `close_window` (never a blind Alt+F4)
+  and `window_action` work through the matching backend, and unsupported
+  Wayland actions return a clear refusal.
+- **Holds are bounded** on every backend: `hold_key`, `key_down` and
+  `mouse_button(down)` auto-release when the hold deadline expires (default 20 s,
+  configurable via `COMPUTER_USE_HOLD_SECONDS`, capped by
+  `COMPUTER_USE_HOLD_MAX_SECONDS`, default 60 s; re-arming extends up to the
+  cap). The watchdog logs `hold deadline reached; auto-released ...` and
+  `runtime_status` already reports `hold.active` / remaining milliseconds.
+  Native Wayland pointer holds and long `hold_key` need `dotool`; `ydotool`
+  alone is refused with `REFUSED[wayland_hold_unavailable]`.
 - **OCR** (`find_text`, `click_text`, `screenshot(ocr=True)`) uses the optional
   local `tesseract` CLI on the screenshot pixels. If it is missing, those calls
   say so clearly.
@@ -347,10 +369,15 @@ When the MCP server is the Linux one (`scripts/computer_use_mcp_linux.py`):
   which package to install.
 - **Pause**: `pause(action="on"|"off"|"toggle")`, `release_all` and
   **Ctrl+Alt+F12** (grabbed with XGrabKey on the root window when possible)
-  work the same as on Windows. Read-only mode blocks every input, window and
-  launch tool while keeping inspection tools available.
+  work the same as on Windows. On native Wayland the pause hotkey is not armed
+  (no X11 grab); use the `pause` tool instead. Read-only mode blocks every
+  input, window and launch tool while keeping inspection tools available.
+- **Diagnostics**: `./Computer-Use.sh --doctor` (or `runtime_status`) reports
+  backend, input method, capture source, X11/XTEST, Wayland tools, AT-SPI bus,
+  clipboard, OCR and hold settings as JSON; use it first when a call behaves
+  unexpectedly.
 - **Audit log**: `.runtime/logs/actions.log` (same rotation at 5 MB and typed
-  text redaction). `runtime_status` reports X11/XTEST/clipboard/OCR health.
+  text redaction).
 - 46 tools are registered with the same names, descriptions and parameter
   signatures as the Windows server, so tool calls written for one platform
   work on the other except where the notes above say the backend differs.

@@ -390,6 +390,234 @@ def check_launcher(temp_dir: str) -> None:
     record("Launcher preflight helper accepts the server", check["ok"], check["detail"][:80])
 
 
+def _load_helper(name: str):
+    spec = importlib.util.spec_from_file_location(
+        f"cu_{name}_selftest", str(HERE / f"{name}.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_native_helpers(temp_dir: str) -> None:
+    wl = _load_helper("wayland_linux")
+    atspi = _load_helper("atspi_linux")
+    saved_no_atspi = os.environ.get("COMPUTER_USE_NO_ATSPI")
+    saved_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    saved_which = wl.which
+    try:
+        wl.which = lambda name: None
+        status = wl.status()
+        try:
+            wl.validate_keys(["ctrl", "a"])
+            keyboard_code = ""
+        except wl.WaylandError as exc:
+            keyboard_code = exc.code
+        record("Wayland helper reports structured keyboard refusal",
+               isinstance(status, dict) and "compositor" in status and "tools" in status
+               and keyboard_code == "wayland_keyboard_unavailable", keyboard_code)
+
+        wl.which = lambda name: "/usr/bin/ydotool" if name == "ydotool" else None
+        wl.validate_keys(["ctrl", "a"])
+        try:
+            wl.validate_keys(["definitely-not-a-key"])
+            bad_code = ""
+        except wl.WaylandError as exc:
+            bad_code = exc.code
+        record("Wayland validates key names before typing",
+               bad_code == "unsupported_key", bad_code)
+
+        wl.which = lambda name: "/usr/bin/dotool" if name == "dotool" else None
+        dotool_holds = wl.pointer_hold_supported()
+        wl.which = lambda name: "/usr/bin/ydotool" if name == "ydotool" else None
+        ydotool_holds = wl.pointer_hold_supported()
+        record("Wayland hold support is tool-aware",
+               dotool_holds and not ydotool_holds,
+               f"dotool={dotool_holds} ydotool={ydotool_holds}")
+
+        ok_min, min_msg = wl.window_action("1", "sway", "minimize")
+        ok_move, move_msg = wl.window_action("1", "sway", "move")
+        record("Wayland window adapters refuse unsupported actions",
+               (not ok_min) and "not exposed" in min_msg
+               and (not ok_move) and "needs x and y" in move_msg,
+               min_msg[:70])
+
+        os.environ.pop("COMPUTER_USE_NO_ATSPI", None)
+        ids_ok = (atspi.re_id("e12") and not atspi.re_id("ok")
+                  and not atspi.re_id("e") and not atspi.re_id("E3"))
+        os.environ["COMPUTER_USE_NO_ATSPI"] = "1"
+        disabled = atspi.disabled_by_env()
+        os.environ.pop("COMPUTER_USE_NO_ATSPI", None)
+        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        atspi.reset_connection()
+        ok_avail, detail = atspi.available()
+        obs = atspi.observe("", 0, max_items=5, timeout=0.3)
+        record("AT-SPI reports unavailability without raising",
+               ids_ok and disabled and ok_avail is False and bool(detail)
+               and obs.ok is False and obs.degraded.startswith("atspi_unavailable"),
+               f"{detail[:60]} | {obs.degraded[:60]}")
+        sample = atspi.Element(
+            bus=":1.1", path="/org/a11y/atspi/accessible/1", role="push button",
+            name="OK", states=frozenset({"showing", "enabled"}), actions=("Click",),
+            bounds=(10, 20, 80, 30), interfaces=frozenset({"Action", "Component"}), index=1,
+        )
+        line = sample.line()
+        record("AT-SPI element line renders id/role/state/actions",
+               "[e1]" in line and "push button" in line and "state=showing,enabled" in line
+               and "actions=Click" in line and sample.id == "e1"
+               and sample.showing and sample.enabled, line[:110])
+    finally:
+        wl.which = saved_which
+        if saved_no_atspi is None:
+            os.environ.pop("COMPUTER_USE_NO_ATSPI", None)
+        else:
+            os.environ["COMPUTER_USE_NO_ATSPI"] = saved_no_atspi
+        if saved_bus is None:
+            os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        else:
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = saved_bus
+
+
+def check_structured_refusals(temp_dir: str) -> None:
+    audit = os.path.join(temp_dir, "native-audit.log")
+    env_keys = ("COMPUTER_USE_NO_ATSPI", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE",
+                "COMPUTER_USE_WAYLAND_INPUT", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
+    saved = {key: os.environ.get(key) for key in env_keys}
+    try:
+        for key in ("WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "COMPUTER_USE_WAYLAND_INPUT",
+                    "DISPLAY", "COMPUTER_USE_NO_ATSPI"):
+            os.environ.pop(key, None)
+        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        module = load_server(audit)
+
+        doctor = module._doctor()
+        doctor_keys = {"version", "python", "platform", "backend", "input", "x11",
+                       "wayland", "atspi", "hold", "read_only", "paused"}
+        record("Doctor report covers native backends",
+               doctor_keys <= set(doctor) and isinstance(doctor.get("atspi"), dict)
+               and isinstance(doctor.get("wayland"), dict),
+               ", ".join(sorted(set(doctor))))
+
+        env = {key: value for key, value in os.environ.items()
+               if key not in {"COMPUTER_USE_SESSION_TOKEN", "COMPUTER_USE_PARENT_PID"}}
+        done = subprocess.run([sys.executable, str(SERVER), "--doctor"],
+                              capture_output=True, text=True, timeout=40, env=env)
+        try:
+            parsed = json.loads(done.stdout)
+        except Exception:
+            parsed = {}
+        record("--doctor prints JSON without a session token",
+               done.returncode == 0
+               and parsed.get("backend") in {"x11", "xwayland", "wayland-native"}
+               and isinstance(parsed.get("atspi"), dict) and "hold" in parsed
+               and "jeepney" in parsed.get("atspi", {}),
+               (done.stdout or done.stderr)[:80].replace("\n", " "))
+
+        status_text = module.runtime_status()
+        try:
+            status = json.loads(status_text)
+        except Exception:
+            status = {}
+        health = status.get("health") if isinstance(status.get("health"), dict) else {}
+        record("runtime_status includes backend, hold and doctor",
+               status.get("session_token") == "active" and "backend" in status
+               and isinstance(status.get("hold"), dict)
+               and isinstance(status.get("doctor"), dict)
+               and "atspi" in health and "wayland" in health,
+               status_text[:70].replace("\n", " "))
+
+        os.environ["COMPUTER_USE_NO_ATSPI"] = "1"
+        refused = module.click_element("e1")
+        tree_text = module.ui_tree()
+        os.environ.pop("COMPUTER_USE_NO_ATSPI", None)
+        record("Disabled AT-SPI returns REFUSED[atspi_unavailable]",
+               refused.startswith("REFUSED[atspi_unavailable]")
+               and tree_text.startswith("ui_tree: accessibility unavailable"),
+               f"{refused[:64]} | {tree_text[:44]}")
+
+        module._A11Y_CACHE["obs"] = None
+        stale = module.invoke_element("e5")
+        record("eN target without observation returns REFUSED[stale_target]",
+               stale.startswith("REFUSED[stale_target]"), stale[:90])
+
+        if module._wayland is not None:
+            saved_which = module._wayland.which
+            try:
+                module._wayland.which = lambda name: None
+                os.environ["WAYLAND_DISPLAY"] = "wayland-test-0"
+                os.environ["XDG_SESSION_TYPE"] = "wayland"
+                os.environ["COMPUTER_USE_WAYLAND_INPUT"] = "1"
+                module._INPUT_BACKEND = None
+                no_kb = module.press_keys("ctrl+a", verify=False)
+                record("Native Wayland without helpers returns REFUSED[wayland_keyboard_unavailable]",
+                       no_kb.startswith("REFUSED[wayland_keyboard_unavailable]"), no_kb[:90])
+                module._wayland.which = (
+                    lambda name: "/usr/bin/ydotool" if name == "ydotool" else None
+                )
+                no_hold = module.mouse_button("down", "left")
+                try:
+                    module._wayland.scroll(1)
+                    scroll_code = ""
+                except module._wayland.WaylandError as exc:
+                    scroll_code = exc.code
+                record("Wayland hold/scroll without dotool return structured refusals",
+                       no_hold.startswith("REFUSED[wayland_hold_unavailable]")
+                       and scroll_code == "wayland_scroll_unavailable",
+                       f"{no_hold[:64]} | {scroll_code}")
+            finally:
+                module._wayland.which = saved_which
+                module._INPUT_BACKEND = None
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def check_bounded_holds(temp_dir: str) -> None:
+    audit = os.path.join(temp_dir, "hold-audit.log")
+    keys = ("COMPUTER_USE_HOLD_SECONDS", "COMPUTER_USE_HOLD_MAX_SECONDS")
+    saved = {key: os.environ.get(key) for key in keys}
+    os.environ["COMPUTER_USE_HOLD_SECONDS"] = "0.5"
+    os.environ["COMPUTER_USE_HOLD_MAX_SECONDS"] = "1.2"
+    try:
+        module = load_server(audit)
+        released: list[str] = []
+        events: list[str] = []
+        module._key_up_name = lambda name: released.append(name)
+        module._log_event = lambda message: events.append(message)
+        module._HELD_KEYS.append("shift")
+        module._arm_hold()
+        first = module._hold_state()
+        time.sleep(0.3)
+        module._arm_hold()
+        time.sleep(0.3)
+        module._arm_hold()
+        time.sleep(0.3)
+        module._arm_hold()
+        capped = module._hold_state()
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and (module._HELD_KEYS or module._hold_state()["active"]):
+            time.sleep(0.05)
+        after = module._hold_state()
+        record("Bounded hold auto-releases held input at its deadline",
+               first["active"] and 0 < first["expires_in_ms"] <= 500
+               and capped["active"] and 0 < capped["expires_in_ms"] <= 420
+               and not after["active"] and not module._HELD_KEYS
+               and released == ["shift"]
+               and any("auto-released" in event for event in events),
+               f"first={first['expires_in_ms']}ms capped={capped['expires_in_ms']}ms "
+               f"after_active={after['active']} released={released} events={len(events)}")
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 async def check_live() -> None:
     """Exercise the MCP server against a real X11 desktop when DISPLAY is set."""
     if not (os.environ.get("DISPLAY") or "").strip():
@@ -496,7 +724,10 @@ async def check_live() -> None:
                     text, _ = await call("explore", {"window": msg_title})
                     cleanup_pids.add(parse_pid(text))
                     record("Live explore reports window geometry",
-                           f"window: '{msg_title}'" in text and "accessibility: unavailable" in text,
+                           f"window: '{msg_title}'" in text
+                           and "backend:" in text
+                           and ("accessibility tree" in text
+                                or "accessibility: unavailable" in text),
                            text.splitlines()[0][:120] if text else "")
                     record("Live explore OCR reads xmessage text",
                            "SELFTEST" in text and "OCR text:" in text,
@@ -597,9 +828,11 @@ async def check_live() -> None:
                     probe_x = msg_size[0] // 2 if msg_size else 20
                     probe_y = msg_size[1] // 2 if msg_size else 20
                     text, _ = await call("probe", {"x": probe_x, "y": probe_y})
-                    record("Live probe explains missing cursor/accessibility info",
+                    record("Live probe explains cursor info and reports element state",
                            "probe image" in text and "cursor: not exposed" in text
-                           and "no accessibility element" in text, text.splitlines()[0][:120])
+                           and "element:" in text
+                           and ("no accessibility element" in text or "element: e" in text),
+                           text.splitlines()[0][:120])
 
                     text = ""
                     deadline = time.monotonic() + 6
@@ -779,15 +1012,41 @@ async def check_live() -> None:
                     record("Live find_text degrades cleanly",
                            "no text matching" in text or "OCR unavailable" in text, text[:80])
 
-                    # Contract for element-level tools on a backend without an accessibility tree.
+                    # Element-level tools either use AT-SPI or explain/refuse clearly.
                     text, _ = await call("ui_tree", {"title": f"selftest-{tag}"})
-                    record("Live ui_tree explains no accessibility tree",
-                           "no accessible controls" in text and "no desktop accessibility tree" in text,
+                    record("Live ui_tree returns AT-SPI tree or clear unavailable/refusal",
+                           text.startswith("ui_tree:")
+                           and ("accessibility tree" in text
+                                or "accessibility unavailable" in text
+                                or "accessibility: unavailable" in text
+                                or "atspi_" in text)
+                           or text.startswith("REFUSED[atspi_unavailable]"),
                            text[:120])
                     text, _ = await call("find_elements", {"query": "OK"})
-                    record("Live find_elements explains no accessibility tree",
-                           text.startswith("find_elements:") and "no desktop accessibility tree" in text,
+                    record("Live find_elements uses AT-SPI or explains unavailable",
+                           (text.startswith("find_elements:")
+                            and ("find_elements:" in text or "accessibility" in text
+                                 or "no accessible" in text or "atspi_" in text))
+                           or text.startswith("REFUSED[atspi_unavailable]"),
                            text[:120])
+                    invalid_element = await call("click_element", {"target": "e999"})
+                    record("Live click_element refuses stale eN targets",
+                           invalid_element[0].startswith("REFUSED["), invalid_element[0][:100])
+                    doctor_text = subprocess.run(
+                        [sys.executable, str(SERVER), "--doctor"],
+                        capture_output=True, text=True, timeout=40,
+                        env={k: v for k, v in os.environ.items()
+                             if k not in {"COMPUTER_USE_SESSION_TOKEN", "COMPUTER_USE_PARENT_PID"}},
+                    )
+                    try:
+                        doctor_json = json.loads(doctor_text.stdout)
+                    except Exception:
+                        doctor_json = {}
+                    record("Live --doctor reports backend and AT-SPI readiness",
+                           doctor_text.returncode == 0
+                           and doctor_json.get("backend") in {"x11", "xwayland", "wayland-native"}
+                           and isinstance(doctor_json.get("atspi"), dict),
+                           doctor_text.stdout[:100].replace("\n", " "))
 
                     # Pause policy.
                     await call("pause", {"action": "on"})
@@ -901,6 +1160,9 @@ def main() -> int:
         check_update_library(temp_dir)
         check_recover_helper(temp_dir)
         check_launcher(temp_dir)
+        check_native_helpers(temp_dir)
+        check_structured_refusals(temp_dir)
+        check_bounded_holds(temp_dir)
         try:
             asyncio.run(check_live())
         except Exception as exc:  # noqa: BLE001
