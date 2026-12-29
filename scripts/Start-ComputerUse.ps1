@@ -7,8 +7,9 @@
 .DESCRIPTION
     Self-contained launcher. No Node, npm, or system Python is required:
 
-      1. Finds OpenCode (vendor\ -> .runtime\tools\ -> PATH) or downloads the
-         official Windows binary once.
+      1. Prefers OpenCode from vendor\, then a downloaded pinned copy in
+         .runtime\tools\, then downloads the official Windows binary once, and
+         finally falls back to PATH if downloading is unavailable.
       2. Finds uv the same way, then uses it to build .runtime\venv and install
          the native MCP dependencies. If a fresh Windows install lacks the
          Microsoft VC++ runtime DLLs (MFC/CRT) that pywin32 needs, the launcher
@@ -212,7 +213,7 @@ $script:BackupRoot = Join-Path $script:Runtime "backup"
 $script:RepoSlug = "hailongcoding/Opencode-mutation"
 # Pinned toolchain. There is intentionally no update command; change these only
 # when you are prepared to re-test the whole stack.
-$script:OpenCodeVersion = "2.3.2"
+$script:OpenCodeVersion = "2.5.1"
 $script:UvVersion = "0.11.28"
 $script:LastExitCode = 0
 $script:OpenCode = $null
@@ -1354,12 +1355,68 @@ function Resolve-LauncherStartupSources {
 }
 
 # --------------------------------------------------------------- opencode
+function Get-OpenCodeVersion {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $output = $null
+    $code = 1
+    try {
+        $output = & $Path --version 2>$null
+        $code = $LASTEXITCODE
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($null -eq $code) { $code = 0 }
+    if ($code -ne 0) { return $null }
+    $text = (($output | ForEach-Object { [string]$_ }) -join "`n")
+    $match = [regex]::Match($text, '\d+\.\d+\.\d+')
+    if ($match.Success) { return $match.Value }
+    return $null
+}
+
+function Get-OpenCodeCacheInfo {
+    # Windows locks a running .exe, so new downloads use a version-named file
+    # (opencode-<version>.exe). The legacy opencode.exe is still accepted and
+    # remains the stale-cache fallback for older installs.
+    $dir = Join-Path $script:Tools "opencode"
+    $pinned = Join-Path $dir ("opencode-" + $script:OpenCodeVersion + ".exe")
+    $legacy = Join-Path $dir "opencode.exe"
+    $stalePath = $null
+    $staleVersion = $null
+    foreach ($candidate in @($pinned, $legacy)) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $version = Get-OpenCodeVersion $candidate
+        if ($version -eq $script:OpenCodeVersion) {
+            return [pscustomobject]@{
+                Pinned        = $candidate
+                PinnedVersion = $version
+                Stale         = $null
+                StaleVersion  = $null
+            }
+        }
+        if ($version -and (-not $staleVersion -or [version]$version -gt [version]$staleVersion)) {
+            $stalePath = $candidate
+            $staleVersion = $version
+        }
+    }
+    return [pscustomobject]@{
+        Pinned        = $null
+        PinnedVersion = $null
+        Stale         = $stalePath
+        StaleVersion  = $staleVersion
+    }
+}
+
 function Install-OpenCode {
     $version = $script:OpenCodeVersion
     $asset = "opencode-windows-x64.zip"
     $base = "https://github.com/anomalyco/opencode/releases/download/v$version"
 
-    Write-Step "Downloading OpenCode v$version (~125 MB, one time)..."
+    Write-Step "Downloading OpenCode v$version (~130 MB, one time)..."
     $zip = Join-Path $script:Tools "downloads\$asset"
     Save-Download "$base/$asset" $zip
 
@@ -1370,35 +1427,72 @@ function Install-OpenCode {
         Write-Warn "No checksum published for OpenCode v$version; skipping verification."
     }
 
-    $dir = Join-Path $script:Tools "opencode"
-    Expand-Zip $zip $dir
-    $exe = Get-ChildItem $dir -Recurse -Filter "opencode.exe" | Select-Object -First 1
-    if (-not $exe) { throw "opencode.exe was not found inside the archive." }
-    $target = Join-Path $dir "opencode.exe"
-    if ($exe.FullName -ne $target) { Move-Item $exe.FullName $target -Force }
-    Unblock-File $target -ErrorAction SilentlyContinue
-    Remove-Item $zip -Force -ErrorAction SilentlyContinue
-
-    Invoke-External { & $target --version }
-    if ($script:LastExitCode -ne 0) { throw "The downloaded OpenCode binary does not run." }
-    return $target
+    $staging = Join-Path $script:Tools ("opencode-staging-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    try {
+        Expand-Zip $zip $staging
+        $exe = Get-ChildItem $staging -Recurse -Filter "opencode.exe" | Select-Object -First 1
+        if (-not $exe) { throw "opencode.exe was not found inside the archive." }
+        $stagedVersion = Get-OpenCodeVersion $exe.FullName
+        if (-not $stagedVersion) { throw "The downloaded OpenCode binary does not run." }
+        if ($stagedVersion -ne $version) {
+            throw "Downloaded OpenCode reported version $stagedVersion, expected $version."
+        }
+        $dir = Join-Path $script:Tools "opencode"
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $target = Join-Path $dir ("opencode-" + $version + ".exe")
+        try {
+            Move-Item -LiteralPath $exe.FullName -Destination $target -Force -ErrorAction Stop
+        } catch {
+            throw "Could not install $target (close running OpenCode windows and retry): $($_.Exception.Message)"
+        }
+        Unblock-File $target -ErrorAction SilentlyContinue
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        return $target
+    } finally {
+        Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Resolve-OpenCode {
     $vendor = Join-Path $script:Root "vendor\opencode\opencode.exe"
-    if (Test-Path $vendor) { return $vendor }
+    if (Test-Path -LiteralPath $vendor -PathType Leaf) {
+        $vendorVersion = Get-OpenCodeVersion $vendor
+        if ($vendorVersion -and $vendorVersion -ne $script:OpenCodeVersion) {
+            Write-Warn "vendor\opencode\opencode.exe reports v$vendorVersion, expected pinned v$($script:OpenCodeVersion); using the vendor copy."
+        }
+        return $vendor
+    }
 
-    $cached = Join-Path $script:Tools "opencode\opencode.exe"
-    if (Test-Path $cached) { return $cached }
+    $cache = Get-OpenCodeCacheInfo
+    if ($cache.Pinned) { return $cache.Pinned }
+    $cached = $cache.Stale
+    $cachedVersion = $cache.StaleVersion
 
-    $onPath = Get-Command opencode -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($onPath) { return $onPath.Source }
-
+    # Prefer the pinned download over a global/PATH opencode: newer OpenCode
+    # releases (v2.6.0+) hide free-tier reset times, while the pin shows them.
+    $installError = $null
     try {
         return (Install-OpenCode)
     } catch {
-        Fail "OpenCode is not available: $($_.Exception.Message)`n  Install OpenCode, or place opencode.exe in vendor\opencode\, or retry with network access."
+        $installError = $_.Exception.Message
     }
+
+    if ($cachedVersion) {
+        Write-Warn "Could not download pinned OpenCode v$($script:OpenCodeVersion): $installError"
+        Write-Warn "Using cached OpenCode v$cachedVersion at $cached."
+        return $cached
+    }
+
+    $onPath = Get-Command opencode -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) {
+        $pathVersion = Get-OpenCodeVersion $onPath.Source
+        if (-not $pathVersion) { $pathVersion = "unknown version" }
+        Write-Warn "Could not download pinned OpenCode v$($script:OpenCodeVersion): $installError"
+        Write-Warn "Falling back to PATH opencode ($pathVersion) at $($onPath.Source)."
+        return $onPath.Source
+    }
+
+    Fail "OpenCode is not available: $installError`n  Install OpenCode, place opencode.exe in vendor\opencode\, or retry with network access."
 }
 
 # --------------------------------------------------------------- uv
@@ -1533,7 +1627,8 @@ $env:UV_PYTHON_INSTALL_DIR = Join-Path $script:Tools "python"
 $env:UV_CACHE_DIR = Join-Path $script:Tools "uv-cache"
 
 $opencodeLabel = $script:OpenCode
-if ($script:OpenCode -like "*\vendor\opencode\opencode.exe" -or $script:OpenCode -like "*\.runtime\tools\opencode\opencode.exe") {
+if ($script:OpenCode -like "*\vendor\opencode\opencode.exe" -or
+    $script:OpenCode -like "*\.runtime\tools\opencode\opencode*.exe") {
     $opencodeLabel = "$script:OpenCode (portable)"
 }
 Write-Step "OpenCode: $opencodeLabel"
@@ -1553,8 +1648,12 @@ if ($PrepareVendor) {
     Write-Host ""
     Write-Step "Preparing the portable toolchain in vendor\ (no npm/Node needed)..."
     try {
-        $cachedOpenCode = Join-Path $script:Tools "opencode\opencode.exe"
-        if (-not (Test-Path $cachedOpenCode)) { $null = Install-OpenCode }
+        $cache = Get-OpenCodeCacheInfo
+        if ($cache.Pinned) {
+            $cachedOpenCode = $cache.Pinned
+        } else {
+            $cachedOpenCode = Install-OpenCode
+        }
         $vendorOpenCode = Join-Path $script:Root "vendor\opencode"
         New-Item -ItemType Directory -Force -Path $vendorOpenCode | Out-Null
         Copy-Item $cachedOpenCode (Join-Path $vendorOpenCode "opencode.exe") -Force

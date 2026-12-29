@@ -67,6 +67,10 @@ foreach ($helperName in @(
     "Show-LocalModificationWarning",
     "Invoke-LocalModificationRecovery",
     "Test-LauncherStartupSources",
+    "Get-OpenCodeVersion",
+    "Get-OpenCodeCacheInfo",
+    "Install-OpenCode",
+    "Resolve-OpenCode",
     "Find-BundleCabinet",
     "Expand-CabinetFile",
     "Test-MicrosoftSignedFile",
@@ -987,6 +991,285 @@ try {
         $launcherText -match 'Invoke-LocalModificationRecovery' -and
         $launcherText -match 'exit 90'
     )
+
+    # ---- OpenCode resolution -------------------------------------------------
+    $openCodePinMatch = [regex]::Match(
+        $launcherText, '\$script:OpenCodeVersion\s*=\s*"([^"]+)"'
+    )
+    $openCodePin = if ($openCodePinMatch.Success) {
+        $openCodePinMatch.Groups[1].Value
+    } else {
+        ""
+    }
+    Check "launcher pins OpenCode v2.5.1" ($openCodePin -eq "2.5.1") $openCodePin
+
+    $fakeExe = Join-Path $base "fake-opencode.exe"
+    $fakeSource = Join-Path $base "fake-opencode.cs"
+    Write-TextFile $fakeSource @'
+using System;
+class OpenCodeFake {
+    static int Main(string[] args) {
+        try {
+            string ver = Environment.GetEnvironmentVariable("FAKE_OPENCODE_VERSION");
+            if (string.IsNullOrEmpty(ver)) {
+                string side = System.Reflection.Assembly.GetExecutingAssembly().Location + ".ver";
+                if (System.IO.File.Exists(side)) {
+                    ver = System.IO.File.ReadAllText(side).Trim();
+                }
+            }
+            if (!string.IsNullOrEmpty(ver)) {
+                Console.WriteLine("opencode v" + ver);
+                return 0;
+            }
+        } catch {}
+        return 1;
+    }
+}
+'@
+    $fakeBuilt = $false
+    try {
+        Add-Type -TypeDefinition (Get-Content -Raw -LiteralPath $fakeSource) `
+            -OutputType ConsoleApplication -OutputAssembly $fakeExe -ErrorAction Stop
+        $fakeBuilt = Test-Path -LiteralPath $fakeExe -PathType Leaf
+    } catch {
+        $fakeBuilt = $false
+    }
+    Check "OpenCode test stub compiles" $fakeBuilt
+
+    if ($fakeBuilt) {
+        $savedRoot = $script:Root
+        $savedTools = $script:Tools
+        $savedOpenCodeVersion = $script:OpenCodeVersion
+        $savedPath = $env:PATH
+        $savedFakeEnv = $env:FAKE_OPENCODE_VERSION
+        $savedWarnFunction = (Get-Item Function:\Write-Warn).ScriptBlock
+        $savedStepFunction = (Get-Item Function:\Write-Step).ScriptBlock
+        try {
+            Remove-Item Env:\FAKE_OPENCODE_VERSION -ErrorAction SilentlyContinue
+            $script:OpenCodeVersion = $openCodePin
+            $script:Root = $base
+            $script:Tools = Join-Path $base "opencode-tools"
+            $script:OpenCodeWarnings = New-Object System.Collections.ArrayList
+            function Write-Warn { param([string]$Message) [void]$script:OpenCodeWarnings.Add([string]$Message) }
+            function Write-Step { param([string]$Message) }
+            function Fail { param([string]$Message) throw ("LAUNCHER_FAIL: " + $Message) }
+            function Write-FakeOpenCode {
+                param([string]$Path, [string]$Version)
+                $parent = Split-Path -Parent $Path
+                if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+                Copy-Item -LiteralPath $fakeExe -Destination $Path -Force
+                if ($Version) {
+                    Write-TextFile ($Path + ".ver") $Version
+                } else {
+                    Remove-Item -LiteralPath ($Path + ".ver") -Force -ErrorAction SilentlyContinue
+                }
+            }
+
+            $versionProbe = Join-Path $base "opencode-version-probe.exe"
+            Write-FakeOpenCode $versionProbe "9.9.9"
+            $probedVersion = Get-OpenCodeVersion $versionProbe
+            Check "OpenCode version probing reads --version" (
+                $probedVersion -eq "9.9.9" -and
+                $null -eq (Get-OpenCodeVersion (Join-Path $base "missing-opencode.exe"))
+            ) ([string]$probedVersion)
+
+            # Install-OpenCode itself: staging, version check, versioned target.
+            $script:FakeDownloadCalls = 0
+            $script:FakeExpandCalls = 0
+            $script:FakeExpandVersion = $openCodePin
+            function Save-Download {
+                param([string]$Url, [string]$Destination)
+                $script:FakeDownloadCalls++
+                $parent = Split-Path -Parent $Destination
+                if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+                [IO.File]::WriteAllBytes($Destination, [byte[]](1, 2, 3))
+            }
+            function Get-SumForAsset {
+                param([string]$Url, [string]$Asset)
+                return ("0" * 64)
+            }
+            function Assert-Sha256 {
+                param([string]$Path, [string]$Expected, [string]$Label)
+                if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+                    throw "missing download $Path"
+                }
+            }
+            function Expand-Zip {
+                param([string]$Zip, [string]$Destination)
+                $script:FakeExpandCalls++
+                if (Test-Path -LiteralPath $Destination) {
+                    Remove-Item -LiteralPath $Destination -Recurse -Force
+                }
+                New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+                $stagedExe = Join-Path $Destination "opencode.exe"
+                Copy-Item -LiteralPath $fakeExe -Destination $stagedExe -Force
+                Write-TextFile ($stagedExe + ".ver") $script:FakeExpandVersion
+            }
+
+            $installRoot = Join-Path $base "opencode-install"
+            $script:Tools = $installRoot
+            $env:FAKE_OPENCODE_VERSION = $openCodePin
+            $installResult = ""
+            $installError = ""
+            try {
+                $installResult = Install-OpenCode
+            } catch {
+                $installError = $_.Exception.Message
+            }
+            $expectedInstall = Join-Path $installRoot (
+                "opencode\opencode-" + $openCodePin + ".exe"
+            )
+            Check "OpenCode download installs a version-named pinned binary" (
+                $installResult -eq $expectedInstall -and
+                (Test-Path -LiteralPath $expectedInstall -PathType Leaf) -and
+                (Get-OpenCodeVersion $expectedInstall) -eq $openCodePin -and
+                $script:FakeDownloadCalls -eq 1 -and $script:FakeExpandCalls -eq 1 -and
+                -not (Test-Path -LiteralPath (Join-Path $installRoot "downloads\opencode-windows-x64.zip"))
+            ) ("result=$installResult error=$installError")
+
+            $badInstallRoot = Join-Path $base "opencode-install-bad"
+            $script:Tools = $badInstallRoot
+            $script:FakeExpandVersion = "2.3.2"
+            $env:FAKE_OPENCODE_VERSION = "2.3.2"
+            $wrongRejected = $false
+            $wrongMessage = ""
+            try {
+                $null = Install-OpenCode
+            } catch {
+                $wrongRejected = $true
+                $wrongMessage = $_.Exception.Message
+            }
+            $badTarget = Join-Path $badInstallRoot (
+                "opencode\opencode-" + $openCodePin + ".exe"
+            )
+            Check "OpenCode installer rejects a mismatched downloaded version" (
+                $wrongRejected -and
+                $wrongMessage -match 'reported version 2\.3\.2, expected 2\.5\.1' -and
+                -not (Test-Path -LiteralPath $badTarget)
+            ) $wrongMessage
+
+            Remove-Item Env:\FAKE_OPENCODE_VERSION -ErrorAction SilentlyContinue
+
+            # Resolution order: vendor -> pinned cache/download -> stale cache -> PATH.
+            $script:InstallCalls = 0
+            $script:InstallMode = "success"
+            function Install-OpenCode {
+                $script:InstallCalls++
+                if ($script:InstallMode -eq "fail") { throw "simulated offline" }
+                $dir = Join-Path $script:Tools "opencode"
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+                $target = Join-Path $dir ("opencode-" + $script:OpenCodeVersion + ".exe")
+                Write-FakeOpenCode $target $script:OpenCodeVersion
+                return $target
+            }
+
+            $resRoot = Join-Path $base "opencode-resolve"
+            $resTools = Join-Path $resRoot "runtime-tools"
+            $resPath = Join-Path $resRoot "path-bin"
+            $vendorFile = Join-Path $resRoot "vendor\opencode\opencode.exe"
+            $legacyCache = Join-Path $resTools "opencode\opencode.exe"
+            $versionedCache = Join-Path $resTools ("opencode\opencode-" + $openCodePin + ".exe")
+            $pathFile = Join-Path $resPath "opencode.exe"
+            Write-FakeOpenCode $pathFile "2.6.7"
+            $script:Root = $resRoot
+            $script:Tools = $resTools
+            $env:PATH = $resPath + ";" + $savedPath
+
+            Write-FakeOpenCode $vendorFile "9.9.9"
+            Write-FakeOpenCode $versionedCache $openCodePin
+            $script:InstallCalls = 0
+            $script:InstallMode = "fail"
+            $script:OpenCodeWarnings.Clear()
+            $vendorResolved = Resolve-OpenCode
+            Check "OpenCode resolution prefers vendor over pinned cache" (
+                $vendorResolved -eq $vendorFile -and $script:InstallCalls -eq 0 -and
+                (($script:OpenCodeWarnings -join "`n") -match 'vendor\\opencode.*reports v9\.9\.9.*expected pinned v2\.5\.1')
+            ) $vendorResolved
+
+            Remove-Item -LiteralPath $vendorFile -Force
+            $script:InstallCalls = 0
+            $script:OpenCodeWarnings.Clear()
+            $pinnedResolved = Resolve-OpenCode
+            Check "OpenCode pinned cache wins over PATH without downloading" (
+                $pinnedResolved -eq $versionedCache -and $script:InstallCalls -eq 0 -and
+                $script:OpenCodeWarnings.Count -eq 0
+            ) $pinnedResolved
+
+            Remove-Item -LiteralPath $versionedCache -Force
+            Remove-Item -LiteralPath ($versionedCache + ".ver") -Force -ErrorAction SilentlyContinue
+            Write-FakeOpenCode $legacyCache $openCodePin
+            $script:InstallCalls = 0
+            $legacyPinnedResolved = Resolve-OpenCode
+            Check "OpenCode accepts a legacy cached binary at the pinned version" (
+                $legacyPinnedResolved -eq $legacyCache -and $script:InstallCalls -eq 0
+            ) $legacyPinnedResolved
+
+            Write-FakeOpenCode $legacyCache "2.3.2"
+            $script:InstallCalls = 0
+            $script:InstallMode = "success"
+            $script:OpenCodeWarnings.Clear()
+            $upgraded = Resolve-OpenCode
+            Check "Stale OpenCode cache downloads the pinned build ahead of PATH" (
+                $upgraded -eq $versionedCache -and $script:InstallCalls -eq 1 -and
+                (Test-Path -LiteralPath $versionedCache -PathType Leaf) -and
+                (Get-OpenCodeVersion $upgraded) -eq $openCodePin -and
+                $upgraded -ne $pathFile
+            ) $upgraded
+
+            Remove-Item -LiteralPath $versionedCache -Force
+            Remove-Item -LiteralPath ($versionedCache + ".ver") -Force -ErrorAction SilentlyContinue
+            $script:InstallCalls = 0
+            $script:InstallMode = "fail"
+            $script:OpenCodeWarnings.Clear()
+            $staleFallback = Resolve-OpenCode
+            $staleWarnings = $script:OpenCodeWarnings -join "`n"
+            Check "Failed pinned download falls back to cached OpenCode before PATH" (
+                $staleFallback -eq $legacyCache -and $script:InstallCalls -eq 1 -and
+                $staleWarnings -match 'Could not download pinned OpenCode v2\.5\.1: simulated offline' -and
+                $staleWarnings -match 'Using cached OpenCode v2\.3\.2'
+            ) $staleFallback
+
+            Remove-Item -LiteralPath $legacyCache -Force
+            Remove-Item -LiteralPath ($legacyCache + ".ver") -Force -ErrorAction SilentlyContinue
+            $script:InstallCalls = 0
+            $script:OpenCodeWarnings.Clear()
+            $pathResolved = Resolve-OpenCode
+            $pathWarnings = $script:OpenCodeWarnings -join "`n"
+            Check "Failed pinned download without cache falls back to PATH" (
+                $pathResolved -eq $pathFile -and $script:InstallCalls -eq 1 -and
+                $pathWarnings -match 'Falling back to PATH opencode \(2\.6\.7\)'
+            ) $pathResolved
+
+            $emptyPath = Join-Path $resRoot "empty-path"
+            New-Item -ItemType Directory -Force -Path $emptyPath | Out-Null
+            $env:PATH = $emptyPath
+            $script:InstallCalls = 0
+            $missingFailed = $false
+            $missingMessage = ""
+            try {
+                $null = Resolve-OpenCode
+            } catch {
+                $missingFailed = $true
+                $missingMessage = [string]$_.Exception.Message
+            }
+            Check "Missing OpenCode and failed download report an error" (
+                $missingFailed -and
+                $missingMessage -match 'LAUNCHER_FAIL: OpenCode is not available: simulated offline'
+            ) $missingMessage
+        } finally {
+            if ($null -eq $savedFakeEnv) {
+                Remove-Item Env:\FAKE_OPENCODE_VERSION -ErrorAction SilentlyContinue
+            } else {
+                $env:FAKE_OPENCODE_VERSION = $savedFakeEnv
+            }
+            $env:PATH = $savedPath
+            $script:Root = $savedRoot
+            $script:Tools = $savedTools
+            $script:OpenCodeVersion = $savedOpenCodeVersion
+            Set-Item Function:\Write-Warn -Value $savedWarnFunction
+            Set-Item Function:\Write-Step -Value $savedStepFunction
+        }
+    }
 
     $recoverScript = Join-Path $PSScriptRoot "Recover-Launcher.ps1"
     Check "standalone recovery script exists" (Test-Path -LiteralPath $recoverScript)

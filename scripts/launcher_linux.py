@@ -5,8 +5,9 @@ to this one session only - Linux launcher.
 Self-contained Python 3.9+ (standard library only). Mirrors the Windows
 Start-ComputerUse.ps1 launcher:
 
-  1. Finds OpenCode (vendor/ -> .runtime/tools/ -> PATH) or downloads the
-     official Linux binary once.
+  1. Prefers OpenCode from vendor/, then a downloaded pinned copy in
+     .runtime/tools/, then downloads the official Linux binary once, and
+     finally falls back to PATH if downloading is unavailable.
   2. Finds uv the same way and uses it to build .runtime/venv with private
      MCP dependencies (mcp, Pillow, python-xlib, mss). Nothing is installed
      system-wide; everything lives inside this folder's .runtime directory.
@@ -84,7 +85,7 @@ REPO_SLUG = "hailongcoding/Opencode-mutation"
 
 # Pinned toolchain. There is intentionally no update command; change these
 # only when you are prepared to re-test the whole stack.
-OPENCODE_VERSION = "2.3.2"
+OPENCODE_VERSION = "2.5.1"
 UV_VERSION = "0.11.28"
 RUNTIME_PACKAGES = ["mcp>=1.10,<2", "pillow", "python-xlib", "mss", "jeepney>=0.8"]
 RUNTIME_IMPORT_CHECK = "import mcp.server.fastmcp, PIL, Xlib, jeepney"
@@ -803,6 +804,23 @@ def _remote_text(url: str, timeout: int = 15) -> str | None:
         return None
 
 
+def _parse_opencode_version(text: str) -> str | None:
+    match = re.search(r"(\d+\.\d+\.\d+)", text or "")
+    return match.group(1) if match else None
+
+
+def _opencode_version(path: str | Path) -> str | None:
+    try:
+        done = subprocess.run(
+            [str(path), "--version"], capture_output=True, text=True, timeout=15
+        )
+    except Exception:
+        return None
+    if done.returncode != 0:
+        return None
+    return _parse_opencode_version((done.stdout or "") + "\n" + (done.stderr or ""))
+
+
 def install_opencode(tools: Path = TOOLS) -> str:
     version = OPENCODE_VERSION
     arch = _linux_arch()
@@ -810,8 +828,11 @@ def install_opencode(tools: Path = TOOLS) -> str:
         raise RuntimeError(f"OpenCode has no pinned Linux build for architecture {platform.machine()!r}")
     asset = f"opencode-linux-{arch}{'-musl' if _is_musl() else ''}.tar.gz"
     base = f"https://github.com/anomalyco/opencode/releases/download/v{version}"
+    tools = Path(tools)
+    downloads = tools / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
     write_step(f"Downloading OpenCode v{version} (~{125 if arch == 'x64' else 80} MB, one time)...")
-    archive = tools / "downloads" / asset
+    archive = downloads / asset
     # Large release asset: allow slow links (the 125 MB x64 archive was observed
     # at ~300 KB/s; a fixed 180 s limit aborts such downloads part-way).
     ul.download_file(f"{base}/{asset}", str(archive), timeout=600)
@@ -828,49 +849,83 @@ def install_opencode(tools: Path = TOOLS) -> str:
             )
     else:
         write_warn(f"No checksum published for OpenCode v{version}; skipping verification.")
-    extract_dir = tools / "opencode"
-    extract_tar_gz(str(archive), extract_dir)
-    found = _find_file_named(extract_dir, "opencode")
-    if not found:
-        raise RuntimeError("opencode was not found inside the archive.")
-    target = extract_dir / "opencode"
-    if found != target:
-        shutil.move(str(found), str(target))
+    staging = tools / f".opencode-staging-{uuid.uuid4().hex}"
     try:
-        os.chmod(target, 0o755)
-    except OSError:
-        pass
+        extract_tar_gz(str(archive), staging)
+        found = _find_file_named(staging, "opencode")
+        if not found:
+            raise RuntimeError("opencode was not found inside the archive.")
+        reported = _opencode_version(found)
+        if reported != version:
+            raise RuntimeError(
+                f"Downloaded OpenCode reported version {reported or 'unknown'}, expected {version}."
+            )
+        extract_dir = tools / "opencode"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        target = extract_dir / "opencode"
+        temporary = extract_dir / f".opencode-{uuid.uuid4().hex}.tmp"
+        try:
+            shutil.copyfile(found, temporary)
+            os.chmod(temporary, 0o755)
+            os.replace(temporary, target)
+        except Exception:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     try:
         archive.unlink()
     except OSError:
         pass
-    done = subprocess.run([str(target), "--version"], capture_output=True, text=True, timeout=30)
-    if done.returncode != 0:
-        raise RuntimeError("The downloaded OpenCode binary does not run.")
     return str(target)
 
 
 def resolve_opencode(root: Path | None = None, tools: Path | None = None) -> str:
     root = Path(root or ROOT)
     tools = Path(tools or TOOLS)
-    for candidate in (
-        root / "vendor" / "opencode" / "opencode",
-        tools / "opencode" / "opencode",
-    ):
-        if candidate.is_file():
-            return str(candidate)
-    on_path = shutil.which("opencode")
-    if on_path:
-        return on_path
+    vendor = root / "vendor" / "opencode" / "opencode"
+    if vendor.is_file():
+        vendor_version = _opencode_version(vendor)
+        if vendor_version and vendor_version != OPENCODE_VERSION:
+            write_warn(
+                f"vendor/opencode reports v{vendor_version}, expected pinned "
+                f"v{OPENCODE_VERSION}; using the vendor copy."
+            )
+        return str(vendor)
+
+    cached = tools / "opencode" / "opencode"
+    cached_version = _opencode_version(cached) if cached.is_file() else None
+    if cached_version == OPENCODE_VERSION:
+        return str(cached)
+
+    # Prefer the pinned download over a global/PATH opencode: newer OpenCode
+    # releases (v2.6.0+) hide free-tier reset times, while the pin shows them.
     try:
         return install_opencode(tools)
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001
-        fail(
-            f"OpenCode is not available: {exc}\n  Install OpenCode, or place the "
-            "opencode binary in vendor/opencode/, or retry with network access."
-        )
+        install_error = str(exc)
+
+    if cached_version:
+        write_warn(f"Could not download pinned OpenCode v{OPENCODE_VERSION}: {install_error}")
+        write_warn(f"Using cached OpenCode v{cached_version} at {cached}.")
+        return str(cached)
+
+    on_path = shutil.which("opencode")
+    if on_path:
+        path_version = _opencode_version(on_path) or "unknown version"
+        write_warn(f"Could not download pinned OpenCode v{OPENCODE_VERSION}: {install_error}")
+        write_warn(f"Falling back to PATH opencode ({path_version}) at {on_path}.")
+        return on_path
+
+    fail(
+        f"OpenCode is not available: {install_error}\n  Install OpenCode, place the "
+        "opencode binary in vendor/opencode/, or retry with network access."
+    )
     return ""
 
 
@@ -951,7 +1006,7 @@ def prepare_vendor(root: Path | None = None, tools: Path | None = None) -> int:
     write_step("Preparing the portable toolchain in vendor/ ...")
     try:
         cached_opencode = tools / "opencode" / "opencode"
-        if not cached_opencode.is_file():
+        if not cached_opencode.is_file() or _opencode_version(cached_opencode) != OPENCODE_VERSION:
             install_opencode(tools)
         vendor_opencode.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(cached_opencode, vendor_opencode)

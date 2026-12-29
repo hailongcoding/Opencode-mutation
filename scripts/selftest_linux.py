@@ -389,6 +389,100 @@ def check_launcher(temp_dir: str) -> None:
     check = launcher.test_server_selfcheck(Path(sys.executable), SERVER, timeout=30)
     record("Launcher preflight helper accepts the server", check["ok"], check["detail"][:80])
 
+    record("OpenCode pin stays on v2.5.1 with visible free-tier reset times",
+           launcher.OPENCODE_VERSION == "2.5.1", launcher.OPENCODE_VERSION)
+
+    # OpenCode resolution: vendor -> pinned cache/download -> PATH fallback.
+    saved_which = launcher.shutil.which
+    saved_install = launcher.install_opencode
+    saved_warn = launcher.write_warn
+    warnings: list[str] = []
+    launcher.write_warn = lambda message: warnings.append(str(message))
+
+    def write_fake_opencode(path: Path, version: str | None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if version is None:
+            path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        else:
+            path.write_text(f"#!/bin/sh\necho 'opencode v{version}'\n", encoding="utf-8")
+        os.chmod(path, 0o755)
+
+    try:
+        res_root = Path(temp_dir) / "opencode-resolve"
+        res_tools = res_root / "runtime-tools"
+        res_path = res_root / "path-bin"
+        vendor = res_root / "vendor" / "opencode" / "opencode"
+        cached = res_tools / "opencode" / "opencode"
+        path_bin = res_path / "opencode"
+        res_path.mkdir(parents=True, exist_ok=True)
+        write_fake_opencode(path_bin, "2.6.7")
+        install_calls: list[Path] = []
+
+        def install_fails(tools):
+            install_calls.append(Path(tools))
+            raise RuntimeError("simulated offline")
+
+        def install_writes_pinned(tools):
+            install_calls.append(Path(tools))
+            target = Path(tools) / "opencode" / "opencode"
+            write_fake_opencode(target, launcher.OPENCODE_VERSION)
+            return str(target)
+
+        launcher.install_opencode = install_writes_pinned
+        launcher.shutil.which = (
+            lambda name: str(path_bin) if name == "opencode" else saved_which(name)
+        )
+
+        write_fake_opencode(vendor, "9.9.9")
+        write_fake_opencode(cached, launcher.OPENCODE_VERSION)
+        vendor_result = launcher.resolve_opencode(res_root, res_tools)
+        record("OpenCode resolution prefers vendor over pinned cache",
+               vendor_result == str(vendor) and not install_calls, vendor_result)
+
+        vendor.unlink()
+        cached_result = launcher.resolve_opencode(res_root, res_tools)
+        record("OpenCode pinned cache wins over PATH without downloading",
+               cached_result == str(cached) and not install_calls, cached_result)
+
+        write_fake_opencode(cached, "2.3.2")
+        install_calls.clear()
+        upgraded = launcher.resolve_opencode(res_root, res_tools)
+        record("Stale OpenCode cache is replaced by the pinned download over PATH",
+               upgraded == str(cached) and len(install_calls) == 1
+               and launcher._opencode_version(cached) == launcher.OPENCODE_VERSION,
+               upgraded)
+
+        write_fake_opencode(cached, "2.3.2")
+        launcher.install_opencode = install_fails
+        install_calls.clear()
+        warnings.clear()
+        cached_fallback = launcher.resolve_opencode(res_root, res_tools)
+        record("Failed pinned download falls back to cached OpenCode before PATH",
+               cached_fallback == str(cached)
+               and any("Using cached OpenCode v2.3.2" in item for item in warnings),
+               cached_fallback)
+
+        cached.unlink()
+        warnings.clear()
+        path_fallback = launcher.resolve_opencode(res_root, res_tools)
+        record("Failed pinned download without cache falls back to PATH",
+               path_fallback == str(path_bin)
+               and any("PATH opencode (2.6.7)" in item for item in warnings),
+               path_fallback)
+
+        launcher.shutil.which = lambda name: None
+        try:
+            launcher.resolve_opencode(res_root, res_tools)
+            no_opencode_failed = False
+        except SystemExit as exc:
+            no_opencode_failed = exc.code == 1
+        record("Missing OpenCode and failed download report a launcher error",
+               no_opencode_failed)
+    finally:
+        launcher.install_opencode = saved_install
+        launcher.shutil.which = saved_which
+        launcher.write_warn = saved_warn
+
 
 def _load_helper(name: str):
     spec = importlib.util.spec_from_file_location(

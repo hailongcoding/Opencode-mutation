@@ -153,9 +153,11 @@ cd C:\Users\Admin\projects\demo
 mirrors `Computer-Use.cmd` / `scripts/Start-ComputerUse.ps1` and keeps the same
 runtime layout and guarantees:
 
-- Finds or downloads the pinned official Linux binaries (OpenCode 2.3.2 and uv
+- Finds or downloads the pinned official Linux binaries (OpenCode 2.5.1 and uv
   0.11.28, x64 or arm64, glibc or musl) into `.runtime/tools`, verifies
-  published SHA-256 checksums, and extracts them with Python's `tarfile`.
+  published SHA-256 checksums, and extracts them with Python's `tarfile`. The
+  pinned download is preferred over a global `opencode` on `PATH`; `PATH` is
+  only a fallback when the download fails.
 - Uses uv to create a private uv-managed Python 3.12 in `.runtime/tools/python`
   and an isolated `.runtime/venv` with `mcp>=1.10,<2`, `pillow`, `python-xlib`,
   `mss` and `jeepney>=0.8` (a pure-Python D-Bus client for AT-SPI2). Nothing is
@@ -511,17 +513,22 @@ stack.
 (100 MB file limit). Use Git LFS, or ship the prepared folder as a zip / release
 asset instead of committing `vendor\`.
 
-Tool lookup order: `vendor\` → `.runtime\tools\` (auto-download cache) → `PATH`.
-That means an existing OpenCode/uv install is reused instead of downloading.
+Tool lookup order: `vendor\` → `.runtime\tools\` pinned cache → download the
+pinned OpenCode → older `.runtime\tools\` cache if the download fails → `PATH`
+as the last-resort fallback. The pinned OpenCode download therefore wins over a
+global `opencode` on `PATH`, while an offline machine can still reuse an
+existing install. For uv, an existing `PATH` install is still reused when not
+cached.
 
 ## Version pinning and updates
 
-The toolchain is intentionally frozen to a known-good set: **OpenCode 2.3.2**,
+The toolchain is intentionally frozen to a known-good set: **OpenCode 2.5.1**,
 **uv 0.11.28**, and **Python 3.12**. Auto-update only advances this launcher
 repository's own scripts; it never swaps the OpenCode binary, uv or Python. The
 OpenCode binary and this MCP server were tested together, so silently swapping
 one component is more likely to break the MCP connection than to improve the
-setup.
+setup. This pin stays on OpenCode 2.5.1 because later releases (2.6.0+) removed
+the free-tier limit reset time from the UI.
 
 OpenCode still needs internet for models. The launcher's own files are checked
 against GitHub at startup: a git checkout is fast-forwarded only when it is
