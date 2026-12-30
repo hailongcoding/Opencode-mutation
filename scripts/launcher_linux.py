@@ -5,9 +5,12 @@ to this one session only - Linux launcher.
 Self-contained Python 3.9+ (standard library only). Mirrors the Windows
 Start-ComputerUse.ps1 launcher:
 
-  1. Prefers OpenCode from vendor/, then a downloaded pinned copy in
-     .runtime/tools/, then downloads the official Linux binary once, and
-     finally falls back to PATH if downloading is unavailable.
+  1. Prefers OpenCode from vendor/, then the user's saved OpenCode choice
+     (selected on first run, or updated explicitly with --opencode-version),
+     then downloads the recommended pinned binary once, and finally falls
+     back to PATH if downloading is unavailable. A saved choice is kept across
+     launcher updates; when the launcher recommends a different version later,
+     the user is asked once whether to switch.
   2. Finds uv the same way and uses it to build .runtime/venv with private
      MCP dependencies (mcp, Pillow, python-xlib, mss). Nothing is installed
      system-wide; everything lives inside this folder's .runtime directory.
@@ -31,6 +34,8 @@ edited files are copied to .runtime/backup/local-modifications/<timestamp>/.
   --prepare-vendor  copy OpenCode and uv into vendor/
   --print-config    print the session-only OpenCode config JSON and exit
   --status          print version, local modifications and latest release
+  --opencode-version VERSION
+                    install and remember a specific OpenCode version
   --directory PATH  OpenCode project folder (also --directory=PATH)
 
 Immediately before OpenCode starts the launcher prints a warning banner and
@@ -86,6 +91,17 @@ REPO_SLUG = "hailongcoding/Opencode-mutation"
 # Pinned toolchain. There is intentionally no update command; change these
 # only when you are prepared to re-test the whole stack.
 OPENCODE_VERSION = "2.5.1"
+OPENCODE_RECOMMENDED_NOTE = (
+    "tested with Computer Use and shows free-tier limit reset times"
+)
+# Curated versions tested with this launcher. Keep in sync with
+# OpenCodeKnownGood in Start-ComputerUse.ps1. Entering another version is
+# still allowed, but it is marked as untested.
+OPENCODE_KNOWN_GOOD = (
+    ("2.5.1", "recommended; tested with 46 MCP tools; shows free-tier reset times"),
+    ("2.3.2", "previous tested pin; 46 MCP tools"),
+)
+OPENCODE_CHOICE_FILE = "opencode-choice.json"
 UV_VERSION = "0.11.28"
 RUNTIME_PACKAGES = ["mcp>=1.10,<2", "pillow", "python-xlib", "mss", "jeepney>=0.8"]
 RUNTIME_IMPORT_CHECK = "import mcp.server.fastmcp, PIL, Xlib, jeepney"
@@ -670,10 +686,71 @@ def update_release_folder(
         return result
 
 
+def show_opencode_status() -> None:
+    _write(
+        f"  OpenCode recommended: v{OPENCODE_VERSION} - {OPENCODE_RECOMMENDED_NOTE}",
+        "darkgray",
+    )
+    tested = "; ".join(f"v{version} ({note})" for version, note in OPENCODE_KNOWN_GOOD)
+    write_step(f"OpenCode tested: {tested}")
+    vendor = ROOT / "vendor" / "opencode" / "opencode"
+    if vendor.is_file():
+        vendor_version = _opencode_version(vendor) or "unknown"
+        write_step(
+            f"OpenCode source: vendor/ copy v{vendor_version} "
+            "(user-managed; never updated automatically)"
+        )
+        return
+    preference = load_opencode_preference(TOOLS)
+    if not preference:
+        write_step(
+            "OpenCode choice: none yet (first interactive launch asks; "
+            f"--opencode-version X.Y.Z switches without prompting)"
+        )
+        return
+    if preference.get("source") == "path":
+        saved_path = preference.get("path")
+        live_version = (
+            _opencode_version(saved_path)
+            if saved_path and Path(saved_path).is_file()
+            else None
+        )
+        write_step(
+            f"OpenCode choice: PATH v{live_version or preference.get('version') or 'unknown'} "
+            f"({saved_path})"
+        )
+    else:
+        write_step(
+            f"OpenCode choice: v{preference.get('version')} "
+            f"(saved in {opencode_choice_path(TOOLS)})"
+        )
+    declined = preference.get("declinedRecommended") or []
+    current = preference.get("version")
+    if (
+        current != OPENCODE_VERSION
+        and preference.get("source") == "version"
+        and OPENCODE_VERSION not in declined
+    ):
+        write_step(
+            f"New recommended OpenCode: v{OPENCODE_VERSION} "
+            "(asked once on the next interactive launch)"
+        )
+    history = preference.get("history") or []
+    if history:
+        write_step(f"OpenCode history ({len(history)} event(s), latest first):")
+        for entry in reversed(history[-3:]):
+            _write(
+                f"    {entry.get('at', '?')}  {entry.get('action', '?')}  "
+                f"v{entry.get('from', '?')} -> v{entry.get('to', '?')} "
+                f"[{entry.get('source', '?')}; recommended v{entry.get('recommended', '?')}]"
+            )
+
+
 def show_launcher_status(no_update: bool = False) -> None:
     _write("")
     _write("  Launcher status", "cyan")
     _write("  ---------------", "darkcyan")
+    show_opencode_status()
     baseline = ul.read_manifest(str(BASELINE_PATH))
     source = "local baseline"
     if not baseline:
@@ -821,11 +898,23 @@ def _opencode_version(path: str | Path) -> str | None:
     return _parse_opencode_version((done.stdout or "") + "\n" + (done.stderr or ""))
 
 
-def install_opencode(tools: Path = TOOLS) -> str:
-    version = OPENCODE_VERSION
+def normalize_opencode_version(value: Any) -> str | None:
+    """Return a normalized OpenCode version (without a leading v), or None."""
+    text = str(value or "").strip()
+    if text[:1].lower() == "v":
+        text = text[1:]
+    if re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", text):
+        return text
+    return None
+
+
+def install_opencode(tools: Path = TOOLS, version: str | None = None) -> str:
+    version = normalize_opencode_version(version) if version else OPENCODE_VERSION
+    if not version:
+        raise RuntimeError(f"Invalid OpenCode version: {version!r}")
     arch = _linux_arch()
     if arch not in {"x64", "arm64"}:
-        raise RuntimeError(f"OpenCode has no pinned Linux build for architecture {platform.machine()!r}")
+        raise RuntimeError(f"OpenCode has no Linux build for architecture {platform.machine()!r}")
     asset = f"opencode-linux-{arch}{'-musl' if _is_musl() else ''}.tar.gz"
     base = f"https://github.com/anomalyco/opencode/releases/download/v{version}"
     tools = Path(tools)
@@ -883,11 +972,21 @@ def install_opencode(tools: Path = TOOLS) -> str:
     return str(target)
 
 
-def resolve_opencode(root: Path | None = None, tools: Path | None = None) -> str:
+def resolve_opencode(
+    root: Path | None = None,
+    tools: Path | None = None,
+    version: str | None = None,
+    *,
+    use_vendor: bool = True,
+    allow_fallback: bool = True,
+) -> str:
     root = Path(root or ROOT)
     tools = Path(tools or TOOLS)
+    version = normalize_opencode_version(version) if version else OPENCODE_VERSION
+    if not version:
+        raise RuntimeError(f"Invalid OpenCode version: {version!r}")
     vendor = root / "vendor" / "opencode" / "opencode"
-    if vendor.is_file():
+    if use_vendor and vendor.is_file():
         vendor_version = _opencode_version(vendor)
         if vendor_version and vendor_version != OPENCODE_VERSION:
             write_warn(
@@ -898,27 +997,34 @@ def resolve_opencode(root: Path | None = None, tools: Path | None = None) -> str
 
     cached = tools / "opencode" / "opencode"
     cached_version = _opencode_version(cached) if cached.is_file() else None
-    if cached_version == OPENCODE_VERSION:
+    if cached_version == version:
         return str(cached)
 
     # Prefer the pinned download over a global/PATH opencode: newer OpenCode
     # releases (v2.6.0+) hide free-tier reset times, while the pin shows them.
     try:
-        return install_opencode(tools)
+        return install_opencode(tools, version=version)
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001
         install_error = str(exc)
 
+    if not allow_fallback:
+        raise RuntimeError(install_error)
+
+    install_label = (
+        f"pinned OpenCode v{version}"
+        if version == OPENCODE_VERSION else f"OpenCode v{version}"
+    )
     if cached_version:
-        write_warn(f"Could not download pinned OpenCode v{OPENCODE_VERSION}: {install_error}")
+        write_warn(f"Could not download {install_label}: {install_error}")
         write_warn(f"Using cached OpenCode v{cached_version} at {cached}.")
         return str(cached)
 
     on_path = shutil.which("opencode")
     if on_path:
         path_version = _opencode_version(on_path) or "unknown version"
-        write_warn(f"Could not download pinned OpenCode v{OPENCODE_VERSION}: {install_error}")
+        write_warn(f"Could not download {install_label}: {install_error}")
         write_warn(f"Falling back to PATH opencode ({path_version}) at {on_path}.")
         return on_path
 
@@ -927,6 +1033,429 @@ def resolve_opencode(root: Path | None = None, tools: Path | None = None) -> str
         "opencode binary in vendor/opencode/, or retry with network access."
     )
     return ""
+
+
+# --------------------------------------------------------- OpenCode preference
+
+
+def opencode_choice_path(tools: Path = TOOLS) -> Path:
+    return Path(tools) / OPENCODE_CHOICE_FILE
+
+
+def load_opencode_preference(tools: Path = TOOLS) -> dict[str, Any] | None:
+    path = opencode_choice_path(tools)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        source = str(data.get("source") or "").strip().lower()
+        raw_version = str(data.get("version") or "").strip()
+        if source == "version":
+            version = normalize_opencode_version(raw_version)
+            if not version:
+                raise ValueError(f"invalid version {raw_version!r}")
+        elif source == "path":
+            version = normalize_opencode_version(raw_version) or raw_version or "unknown"
+        else:
+            raise ValueError(f"invalid source {source!r}")
+        declined = data.get("declinedRecommended")
+        history = data.get("history")
+        # Accept a single scalar/dict too: Windows PowerShell 5.1 can unwrap
+        # one-element arrays in some JSON writers, and the same .runtime may be
+        # shared with a Windows checkout.
+        declined_list = declined if isinstance(declined, list) else ([declined] if declined else [])
+        history_list = history if isinstance(history, list) else ([history] if history else [])
+        return {
+            "version": version,
+            "source": source,
+            "path": data.get("path") if isinstance(data.get("path"), str) else None,
+            "seenRecommended": data.get("seenRecommended"),
+            "declinedRecommended": [str(v) for v in declined_list],
+            "history": [h for h in history_list if isinstance(h, dict)],
+        }
+    except Exception as exc:  # noqa: BLE001
+        write_warn(f"Could not read OpenCode preference {path}: {exc}; ignoring it.")
+        return None
+
+
+def save_opencode_preference(tools: Path, state: dict[str, Any]) -> bool:
+    path = opencode_choice_path(tools)
+    temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(
+            json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, path)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        write_warn(f"Could not save OpenCode preference {path}: {exc}")
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _new_opencode_preference(
+    version: str,
+    source: str,
+    *,
+    previous: dict[str, Any] | None = None,
+    path: str | None = None,
+    action: str = "select",
+) -> dict[str, Any]:
+    history = list((previous or {}).get("history") or [])
+    entry = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "action": action,
+        "to": version,
+        "source": source,
+        "recommended": OPENCODE_VERSION,
+    }
+    if previous and previous.get("version"):
+        entry["from"] = previous.get("version")
+    history.append(entry)
+    return {
+        "version": version,
+        "source": source,
+        "path": path,
+        "seenRecommended": OPENCODE_VERSION,
+        "declinedRecommended": list((previous or {}).get("declinedRecommended") or []),
+        "history": history[-25:],
+    }
+
+
+def _find_path_opencode() -> dict[str, str | None] | None:
+    candidate = shutil.which("opencode")
+    if not candidate:
+        return None
+    return {"path": candidate, "version": _opencode_version(candidate)}
+
+
+def _ask_line(ask: Any, prompt_text: str) -> str | None:
+    reader = input if ask is None else ask
+    try:
+        return str(reader(prompt_text))
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
+def _try_opencode_version(
+    root: Path, tools: Path, version: str
+) -> tuple[str | None, str | None]:
+    try:
+        binary = resolve_opencode(
+            root, tools, version=version, use_vendor=False, allow_fallback=False
+        )
+        return binary, None
+    except SystemExit as exc:
+        return None, f"launcher exited ({exc.code})"
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
+
+
+def prompt_first_run_opencode(
+    root: Path,
+    tools: Path,
+    path_candidate: dict[str, str | None] | None = None,
+    *,
+    ask: Any = None,
+    previous: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    if path_candidate is None:
+        path_candidate = _find_path_opencode()
+    while True:
+        options: list[tuple[str, str | None, str]] = [
+            (
+                "recommended",
+                OPENCODE_VERSION,
+                f"Recommended - v{OPENCODE_VERSION}: {OPENCODE_RECOMMENDED_NOTE}",
+            )
+        ]
+        seen = {OPENCODE_VERSION}
+        for known_version, note in OPENCODE_KNOWN_GOOD:
+            normalized = normalize_opencode_version(known_version)
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                options.append(("version", normalized, f"Tested older - v{normalized}: {note}"))
+        if path_candidate:
+            path_version = path_candidate.get("version") or "unknown version"
+            options.append((
+                "path",
+                path_candidate.get("path"),
+                f"Use OpenCode on PATH - v{path_version}: {path_candidate.get('path')}",
+            ))
+        options.append(("custom", None, "Enter a specific version (for example 2.5.1 or v2.6.2)"))
+        _write("")
+        _write("  OpenCode setup (first run)", "cyan")
+        _write(
+            f"  Recommended: v{OPENCODE_VERSION} - {OPENCODE_RECOMMENDED_NOTE}",
+            "darkgray",
+        )
+        for index, (_kind, _value, label) in enumerate(options, start=1):
+            _write(f"    [{index}] {label}")
+        answer = _ask_line(ask, "  Select [1]: ")
+        if answer is None:
+            raise EOFError("OpenCode version selection cancelled.")
+        answer = answer.strip() or "1"
+        if not answer.isdigit() or not 1 <= int(answer) <= len(options):
+            write_warn(f"Invalid choice '{answer}'. Enter a number from 1 to {len(options)}.")
+            continue
+        kind, value, _label = options[int(answer) - 1]
+        if kind == "path":
+            chosen_path = value or ""
+            if not chosen_path or not Path(chosen_path).is_file():
+                write_warn(f"PATH OpenCode is no longer available at {chosen_path or '(none)'}.")
+                path_candidate = _find_path_opencode()
+                continue
+            actual = _opencode_version(chosen_path) or "unknown"
+            preference = _new_opencode_preference(
+                actual,
+                "path",
+                previous=previous,
+                path=chosen_path,
+                action="reselect" if previous else "select",
+            )
+            return preference, chosen_path
+        if kind == "custom":
+            while True:
+                raw = _ask_line(ask, "  Version (blank to go back): ")
+                if raw is None:
+                    raise EOFError("OpenCode version selection cancelled.")
+                if not raw.strip():
+                    break
+                version = normalize_opencode_version(raw)
+                if not version:
+                    write_warn(
+                        f"'{raw.strip()}' is not a valid version; expected something like 2.5.1."
+                    )
+                    continue
+                if version not in seen:
+                    write_step(
+                        f"OpenCode v{version} is not in this launcher's tested list; trying it anyway."
+                    )
+                binary, error = _try_opencode_version(root, tools, version)
+                if binary:
+                    preference = _new_opencode_preference(
+                        version,
+                        "version",
+                        previous=previous,
+                        action="update" if previous else "select",
+                    )
+                    return preference, binary
+                write_warn(f"Could not install OpenCode v{version}: {error}")
+                write_step("Check the version number and network, or enter another version.")
+            continue
+        version = value or OPENCODE_VERSION
+        binary, error = _try_opencode_version(root, tools, version)
+        if binary:
+            preference = _new_opencode_preference(
+                version,
+                "version",
+                previous=previous,
+                action="update" if previous else "select",
+            )
+            return preference, binary
+        write_warn(f"Could not install OpenCode v{version}: {error}")
+        write_step("Choose another option, retry, or press Ctrl+C to cancel.")
+
+
+def prompt_recommended_opencode_update(
+    root: Path,
+    tools: Path,
+    state: dict[str, Any],
+    current_version: str,
+    *,
+    ask: Any = None,
+) -> tuple[dict[str, Any], str | None, bool]:
+    recommended = OPENCODE_VERSION
+    _write("")
+    _write("  OpenCode recommendation changed", "cyan")
+    _write(
+        f"  This launcher now recommends v{recommended}: {OPENCODE_RECOMMENDED_NOTE}",
+        "darkgray",
+    )
+    _write(f"  You are using v{current_version}.")
+    answer = _ask_line(ask, f"  Switch to v{recommended}? [y/N]: ")
+    if answer is None:
+        answer = ""
+    if answer.strip().lower() in {"y", "yes"}:
+        binary, error = _try_opencode_version(root, tools, recommended)
+        if binary:
+            preference = _new_opencode_preference(
+                recommended, "version", previous=state, action="switch"
+            )
+            return preference, binary, True
+        write_warn(f"Could not install recommended OpenCode v{recommended}: {error}")
+        write_warn(
+            f"Keeping v{current_version}; switch later with --opencode-version {recommended}."
+        )
+        return state, None, False
+    declined = list(state.get("declinedRecommended") or [])
+    if recommended not in declined:
+        declined.append(recommended)
+    preference = dict(state)
+    preference["seenRecommended"] = recommended
+    preference["declinedRecommended"] = declined[-10:]
+    history = list(state.get("history") or [])
+    history.append({
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "action": "decline",
+        "from": current_version,
+        "to": current_version,
+        "source": state.get("source"),
+        "recommended": recommended,
+    })
+    preference["history"] = history[-25:]
+    return preference, None, False
+
+
+def resolve_opencode_for_launch(
+    root: Path | None = None,
+    tools: Path | None = None,
+    *,
+    interactive: bool = False,
+    requested_version: str | None = None,
+    ask: Any = None,
+) -> str:
+    root = Path(root or ROOT)
+    tools = Path(tools or TOOLS)
+    if os.environ.get("COMPUTER_USE_NO_OPENCODE_PROMPT", "").lower() in {"1", "true", "yes", "on"}:
+        interactive = False
+
+    vendor = root / "vendor" / "opencode" / "opencode"
+    if vendor.is_file():
+        return resolve_opencode(root, tools)
+
+    state = load_opencode_preference(tools)
+    path_candidate = _find_path_opencode()
+
+    if requested_version:
+        requested = normalize_opencode_version(requested_version)
+        if not requested:
+            fail(
+                f"Invalid OpenCode version '{requested_version}'. "
+                "Use a version such as 2.5.1."
+            )
+        try:
+            binary = resolve_opencode(
+                root, tools, version=requested, use_vendor=False, allow_fallback=False
+            )
+        except Exception as exc:  # noqa: BLE001
+            fail(
+                f"Could not install OpenCode v{requested}: {exc}\n"
+                "  Check the version number and network, then try again."
+            )
+        preference = _new_opencode_preference(
+            requested,
+            "version",
+            previous=state,
+            action="switch" if state else "select",
+        )
+        save_opencode_preference(tools, preference)
+        write_ok(f"OpenCode preference saved: v{requested}")
+        return binary
+
+    if state is None:
+        if not interactive:
+            return resolve_opencode(root, tools)
+        try:
+            preference, binary = prompt_first_run_opencode(
+                root, tools, path_candidate, ask=ask
+            )
+        except EOFError as exc:
+            fail(str(exc))
+        save_opencode_preference(tools, preference)
+        write_ok(
+            f"OpenCode preference saved: v{preference.get('version')} "
+            f"({opencode_choice_path(tools)})"
+        )
+        return binary
+
+    source = str(state.get("source") or "")
+    binary: str | None = None
+    current_version = str(state.get("version") or "unknown")
+    selected_version: str | None = None
+
+    if source == "path":
+        saved_path = state.get("path")
+        if saved_path and Path(saved_path).is_file():
+            binary = str(saved_path)
+            current_version = _opencode_version(binary) or current_version
+        else:
+            write_warn(f"Saved PATH OpenCode is missing: {saved_path or '(none)'}")
+            if interactive:
+                try:
+                    preference, binary = prompt_first_run_opencode(
+                        root, tools, path_candidate, ask=ask, previous=state
+                    )
+                except EOFError as exc:
+                    fail(str(exc))
+                save_opencode_preference(tools, preference)
+                return binary
+            if path_candidate and path_candidate.get("path"):
+                return str(path_candidate["path"])
+            return resolve_opencode(root, tools)
+    elif source == "version":
+        selected_version = normalize_opencode_version(state.get("version"))
+        if not selected_version:
+            write_warn(
+                f"OpenCode preference has an invalid version {state.get('version')!r}; resetting."
+            )
+            if interactive:
+                try:
+                    preference, binary = prompt_first_run_opencode(
+                        root, tools, path_candidate, ask=ask, previous=state
+                    )
+                except EOFError as exc:
+                    fail(str(exc))
+                save_opencode_preference(tools, preference)
+                return binary
+            return resolve_opencode(root, tools)
+        current_version = selected_version
+    else:
+        write_warn(f"OpenCode preference has an invalid source {source!r}; resetting.")
+        if interactive:
+            try:
+                preference, binary = prompt_first_run_opencode(
+                    root, tools, path_candidate, ask=ask, previous=state
+                )
+            except EOFError as exc:
+                fail(str(exc))
+            save_opencode_preference(tools, preference)
+            return binary
+        return resolve_opencode(root, tools)
+
+    recommended = OPENCODE_VERSION
+    if (
+        interactive
+        and current_version != recommended
+        and recommended not in (state.get("declinedRecommended") or [])
+        and state.get("seenRecommended") != recommended
+    ):
+        try:
+            preference, switched_binary, switched = prompt_recommended_opencode_update(
+                root, tools, state, current_version, ask=ask
+            )
+        except EOFError:
+            preference, switched_binary, switched = state, None, False
+        if switched and switched_binary:
+            save_opencode_preference(tools, preference)
+            write_ok(f"OpenCode switched to v{preference.get('version')}.")
+            return switched_binary
+        if preference != state:
+            save_opencode_preference(tools, preference)
+
+    if source == "path" and binary:
+        return binary
+    if selected_version:
+        return resolve_opencode(
+            root, tools, version=selected_version, use_vendor=False, allow_fallback=True
+        )
+    return resolve_opencode(root, tools)
 
 
 def install_uv(tools: Path = TOOLS) -> str:
@@ -1598,12 +2127,13 @@ def parse_arguments(argv: list[str], env: dict | None = None) -> dict:
     flags = {
         "reinstall": False, "selftest": False, "prepare_vendor": False,
         "read_only": False, "no_update": False, "print_config": False,
-        "status": False, "doctor": False,
+        "status": False, "doctor": False, "opencode_version": None,
     }
     read_only = bool(re.match(r"^(1|true|yes|on)$", str(env.get("COMPUTER_USE_READ_ONLY", "")).lower()))
     flags["read_only"] = read_only
     directory: str | None = None
     directory_error = ""
+    opencode_version_error = ""
     passthrough: list[str] = []
     index = 0
     while index < len(argv):
@@ -1625,6 +2155,14 @@ def parse_arguments(argv: list[str], env: dict | None = None) -> dict:
             flags["prepare_vendor"] = True
         elif low in {"--print-config", "-printconfig"}:
             flags["print_config"] = True
+        elif low in {"--opencode-version", "-opencodeversion"}:
+            if index + 1 >= len(argv):
+                opencode_version_error = "--opencode-version requires a version."
+                break
+            flags["opencode_version"] = str(argv[index + 1])
+            index += 1
+        elif re.match(r"^-{1,2}opencode-version=(.+)$", arg, re.I):
+            flags["opencode_version"] = arg.split("=", 1)[1]
         elif low in {"-directory", "--directory"}:
             if index + 1 >= len(argv):
                 directory_error = "-Directory requires a folder path."
@@ -1638,6 +2176,7 @@ def parse_arguments(argv: list[str], env: dict | None = None) -> dict:
         index += 1
     flags["directory"] = directory
     flags["directory_error"] = directory_error
+    flags["opencode_version_error"] = opencode_version_error
     flags["args"] = passthrough
     return flags
 
@@ -1648,6 +2187,8 @@ def main(argv: list[str] | None = None) -> int:
     opts = parse_arguments(argv)
     if opts["directory_error"]:
         fail(opts["directory_error"])
+    if opts.get("opencode_version_error"):
+        fail(opts["opencode_version_error"])
     read_only_mode = opts["read_only"]
     no_update_mode = opts["no_update"]
     opencode_args = opts["args"]
@@ -1722,7 +2263,22 @@ def main(argv: list[str] | None = None) -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     TOOLS.mkdir(parents=True, exist_ok=True)
 
-    opencode = resolve_opencode(ROOT, TOOLS)
+    if opts["prepare_vendor"]:
+        opencode = resolve_opencode(ROOT, TOOLS)
+    else:
+        interactive_opencode = (
+            _input_interactive()
+            and not opts["selftest"]
+            and not opts["print_config"]
+            and not opts["status"]
+            and not opts["doctor"]
+        )
+        opencode = resolve_opencode_for_launch(
+            ROOT,
+            TOOLS,
+            interactive=interactive_opencode,
+            requested_version=opts.get("opencode_version"),
+        )
     uv = resolve_uv(ROOT, TOOLS)
     py_fallback = None
     if not uv:

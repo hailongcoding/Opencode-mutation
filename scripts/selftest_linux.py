@@ -371,6 +371,31 @@ def check_launcher(temp_dir: str) -> None:
            missing["directory_error"] == "-Directory requires a folder path.", missing["directory_error"])
     env_ro = launcher.parse_arguments([], {"COMPUTER_USE_READ_ONLY": "true"})
     record("COMPUTER_USE_READ_ONLY env enables read-only", env_ro["read_only"])
+    version_opt = launcher.parse_arguments(
+        ["--opencode-version", "v2.3.2", "pair"], {"COMPUTER_USE_READ_ONLY": ""}
+    )
+    version_opt_eq = launcher.parse_arguments(
+        ["--opencode-version=2.6.2"], {"COMPUTER_USE_READ_ONLY": ""}
+    )
+    version_opt_alias = launcher.parse_arguments(
+        ["-OpenCodeVersion", "2.5.1"], {"COMPUTER_USE_READ_ONLY": ""}
+    )
+    version_opt_missing = launcher.parse_arguments(
+        ["--opencode-version"], {"COMPUTER_USE_READ_ONLY": ""}
+    )
+    record("--opencode-version parses value/equals/aliases and keeps passthrough",
+           version_opt["opencode_version"] == "v2.3.2"
+           and version_opt["args"] == ["pair"]
+           and version_opt_eq["opencode_version"] == "2.6.2"
+           and version_opt_alias["opencode_version"] == "2.5.1"
+           and version_opt_missing["opencode_version_error"]
+           == "--opencode-version requires a version.",
+           str((version_opt, version_opt_eq, version_opt_missing)))
+    record("OpenCode version normalization accepts v-prefixed semver and rejects junk",
+           launcher.normalize_opencode_version("v2.5.1") == "2.5.1"
+           and launcher.normalize_opencode_version(" 2.6.2-rc.1+build ") == "2.6.2-rc.1+build"
+           and launcher.normalize_opencode_version("2.5") is None
+           and launcher.normalize_opencode_version("latest") is None)
 
     relay = Path(temp_dir) / "relay-root"
     relay.mkdir()
@@ -398,6 +423,9 @@ def check_launcher(temp_dir: str) -> None:
     saved_warn = launcher.write_warn
     warnings: list[str] = []
     launcher.write_warn = lambda message: warnings.append(str(message))
+    saved_write = launcher._write
+    output_lines: list[str] = []
+    launcher._write = lambda text="", color=None: output_lines.append(str(text))
 
     def write_fake_opencode(path: Path, version: str | None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -418,14 +446,14 @@ def check_launcher(temp_dir: str) -> None:
         write_fake_opencode(path_bin, "2.6.7")
         install_calls: list[Path] = []
 
-        def install_fails(tools):
+        def install_fails(tools, version=None):
             install_calls.append(Path(tools))
             raise RuntimeError("simulated offline")
 
-        def install_writes_pinned(tools):
+        def install_writes_pinned(tools, version=None):
             install_calls.append(Path(tools))
             target = Path(tools) / "opencode" / "opencode"
-            write_fake_opencode(target, launcher.OPENCODE_VERSION)
+            write_fake_opencode(target, version or launcher.OPENCODE_VERSION)
             return str(target)
 
         launcher.install_opencode = install_writes_pinned
@@ -478,10 +506,434 @@ def check_launcher(temp_dir: str) -> None:
             no_opencode_failed = exc.code == 1
         record("Missing OpenCode and failed download report a launcher error",
                no_opencode_failed)
+
+        # ---- First-run choice, persistence, recommendation prompts -----------
+        available_versions = {"2.5.1", "2.3.2", "2.5.2", "2.6.2"}
+        version_installs: list[tuple[Path, str | None]] = []
+
+        def install_version(tools, version=None):
+            normalized = (
+                launcher.normalize_opencode_version(version)
+                if version else launcher.OPENCODE_VERSION
+            )
+            version_installs.append((Path(tools), normalized))
+            if normalized not in available_versions:
+                raise RuntimeError(f"simulated unavailable release v{normalized}")
+            target = Path(tools) / "opencode" / "opencode"
+            write_fake_opencode(target, normalized)
+            return str(target)
+
+        launcher.install_opencode = install_version
+
+        def make_ask(*values):
+            items = list(values)
+            prompts: list[str] = []
+
+            def ask(prompt_text):
+                prompts.append(str(prompt_text))
+                if not items:
+                    raise AssertionError(f"unexpected prompt: {prompt_text}")
+                return items.pop(0)
+
+            return ask, prompts, items
+
+        def reject_ask(prompt_text):
+            raise AssertionError(f"unexpected prompt: {prompt_text}")
+
+        def read_choice(tools):
+            return json.loads((Path(tools) / "opencode-choice.json").read_text(encoding="utf-8"))
+
+        # Recommended (default Enter) selection on first run.
+        tools_recommended = res_root / "choice-recommended"
+        launcher.shutil.which = lambda name: None
+        warnings.clear()
+        output_lines.clear()
+        ask, prompts, left = make_ask("")
+        binary_recommended = launcher.resolve_opencode_for_launch(
+            res_root, tools_recommended, interactive=True, ask=ask
+        )
+        state_recommended = read_choice(tools_recommended)
+        output_text = "\n".join(output_lines)
+        record("First-run menu offers recommended, tested older, and custom choices",
+               "OpenCode setup (first run)" in output_text
+               and "Recommended - v2.5.1" in output_text
+               and "Tested older - v2.3.2" in output_text
+               and "Enter a specific version" in output_text
+               and "Use OpenCode on PATH" not in output_text
+               and not left,
+               output_text[:240])
+        record("First-run default selects and remembers the recommended version",
+               binary_recommended == str(tools_recommended / "opencode" / "opencode")
+               and launcher._opencode_version(binary_recommended) == "2.5.1"
+               and state_recommended["version"] == "2.5.1"
+               and state_recommended["source"] == "version"
+               and state_recommended["seenRecommended"] == "2.5.1"
+               and state_recommended["history"][-1]["action"] == "select"
+               and state_recommended["history"][-1]["to"] == "2.5.1",
+               str(state_recommended))
+
+        # Tested older version choice.
+        tools_older = res_root / "choice-older"
+        ask, prompts, left = make_ask("2")
+        binary_older = launcher.resolve_opencode_for_launch(
+            res_root, tools_older, interactive=True, ask=ask
+        )
+        state_older = read_choice(tools_older)
+        record("First-run menu can pick a tested older version",
+               launcher._opencode_version(binary_older) == "2.3.2"
+               and state_older["version"] == "2.3.2"
+               and state_older["source"] == "version",
+               str(state_older))
+
+        # PATH option appears only when opencode is on PATH and is persisted.
+        tools_path = res_root / "choice-path"
+        launcher.shutil.which = (
+            lambda name: str(path_bin) if name == "opencode" else saved_which(name)
+        )
+        warnings.clear()
+        output_lines.clear()
+        ask, prompts, left = make_ask("3")
+        before_path_installs = len(version_installs)
+        binary_path = launcher.resolve_opencode_for_launch(
+            res_root, tools_path, interactive=True, ask=ask
+        )
+        state_path = read_choice(tools_path)
+        output_text = "\n".join(output_lines)
+        record("First-run menu detects PATH opencode and remembers it",
+               "Use OpenCode on PATH - v2.6.7" in output_text
+               and str(path_bin) in output_text
+               and binary_path == str(path_bin)
+               and len(version_installs) == before_path_installs
+               and state_path["source"] == "path"
+               and state_path["path"] == str(path_bin)
+               and state_path["version"] == "2.6.7"
+               and state_path["history"][-1]["source"] == "path",
+               str(state_path))
+        history_path_before = len(state_path["history"])
+        binary_path_again = launcher.resolve_opencode_for_launch(
+            res_root, tools_path, interactive=True, ask=reject_ask
+        )
+        record("Saved PATH choice is reused without prompting or reinstalling",
+               binary_path_again == str(path_bin)
+               and len(version_installs) == before_path_installs
+               and len(read_choice(tools_path)["history"]) == history_path_before,
+               binary_path_again)
+
+        # Invalid menu input re-asks instead of aborting.
+        launcher.shutil.which = lambda name: None
+        tools_retry = res_root / "choice-retry"
+        warnings.clear()
+        ask, prompts, left = make_ask("99", "0", "1")
+        binary_retry = launcher.resolve_opencode_for_launch(
+            res_root, tools_retry, interactive=True, ask=ask
+        )
+        record("Invalid first-run menu choice warns and re-asks",
+               launcher._opencode_version(binary_retry) == "2.5.1"
+               and any("Invalid choice '99'" in item for item in warnings)
+               and any("Invalid choice '0'" in item for item in warnings)
+               and len(prompts) == 3 and not left,
+               " | ".join(warnings))
+
+        # Custom input: invalid format, unavailable release, then a valid one.
+        tools_custom = res_root / "choice-custom"
+        warnings.clear()
+        output_lines.clear()
+        ask, prompts, left = make_ask("3", "banana", "2.5", "9.9.8", "v2.6.2")
+        binary_custom = launcher.resolve_opencode_for_launch(
+            res_root, tools_custom, interactive=True, ask=ask
+        )
+        state_custom = read_choice(tools_custom)
+        output_text = "\n".join(output_lines)
+        record("Custom version rejects bad format and unavailable releases, then retries",
+               launcher._opencode_version(binary_custom) == "2.6.2"
+               and state_custom["version"] == "2.6.2"
+               and state_custom["source"] == "version"
+               and state_custom["history"][-1]["to"] == "2.6.2"
+               and any("'banana' is not a valid version" in item for item in warnings)
+               and any("'2.5' is not a valid version" in item for item in warnings)
+               and any("Could not install OpenCode v9.9.8" in item for item in warnings)
+               and any("simulated unavailable release v9.9.8" in item for item in warnings)
+               and "not in this launcher's tested list" in output_text
+               and not left,
+               " | ".join(warnings))
+        custom_history_before = len(state_custom["history"])
+        custom_installs_before = len(version_installs)
+        binary_custom_again = launcher.resolve_opencode_for_launch(
+            res_root, tools_custom, interactive=True, ask=reject_ask
+        )
+        binary_custom_silent = launcher.resolve_opencode_for_launch(
+            res_root, tools_custom, interactive=False, ask=reject_ask
+        )
+        record("Saved custom version is reused on later launches without prompting",
+               binary_custom_again == binary_custom
+               and binary_custom_silent == binary_custom
+               and launcher._opencode_version(binary_custom_again) == "2.6.2"
+               and len(version_installs) == custom_installs_before
+               and len(read_choice(tools_custom)["history"]) == custom_history_before,
+               binary_custom_again)
+
+        # Blank custom input returns to the menu.
+        tools_blank = res_root / "choice-blank"
+        ask, prompts, left = make_ask("3", "", "1")
+        binary_blank = launcher.resolve_opencode_for_launch(
+            res_root, tools_blank, interactive=True, ask=ask
+        )
+        record("Blank custom version returns to the first-run menu",
+               launcher._opencode_version(binary_blank) == "2.5.1"
+               and read_choice(tools_blank)["version"] == "2.5.1"
+               and any("Version (blank to go back)" in item for item in prompts)
+               and not left,
+               str(read_choice(tools_blank)))
+
+        # Explicit --opencode-version switches and records history.
+        warnings.clear()
+        output_lines.clear()
+        binary_switch = launcher.resolve_opencode_for_launch(
+            res_root, tools_custom, interactive=True,
+            requested_version="v2.3.2", ask=reject_ask,
+        )
+        state_switch = read_choice(tools_custom)
+        record("Explicit --opencode-version switches, saves, and appends history",
+               launcher._opencode_version(binary_switch) == "2.3.2"
+               and state_switch["version"] == "2.3.2"
+               and state_switch["seenRecommended"] == "2.5.1"
+               and len(state_switch["history"]) == custom_history_before + 1
+               and state_switch["history"][-1]["action"] == "switch"
+               and state_switch["history"][-1]["from"] == "2.6.2"
+               and state_switch["history"][-1]["to"] == "2.3.2",
+               str(state_switch["history"][-1]))
+        invalid_switch_failed = False
+        try:
+            launcher.resolve_opencode_for_launch(
+                res_root, tools_custom, interactive=True,
+                requested_version="latest", ask=reject_ask,
+            )
+        except SystemExit as exc:
+            invalid_switch_failed = exc.code == 1
+        unavailable_switch_failed = False
+        try:
+            launcher.resolve_opencode_for_launch(
+                res_root, tools_custom, interactive=True,
+                requested_version="9.9.7", ask=reject_ask,
+            )
+        except SystemExit as exc:
+            unavailable_switch_failed = exc.code == 1
+        state_after_bad_switches = read_choice(tools_custom)
+        record("Invalid or unavailable explicit version fails without changing the saved choice",
+               invalid_switch_failed and unavailable_switch_failed
+               and state_after_bad_switches["version"] == "2.3.2"
+               and len(state_after_bad_switches["history"]) == custom_history_before + 1,
+               str(state_after_bad_switches["version"]))
+
+        # Non-interactive first run does not prompt or write preference state.
+        tools_silent = res_root / "choice-silent"
+        binary_silent = launcher.resolve_opencode_for_launch(
+            res_root, tools_silent, interactive=False, ask=reject_ask
+        )
+        record("Non-interactive first run skips the chooser and writes no preference",
+               launcher._opencode_version(binary_silent) == "2.5.1"
+               and not (tools_silent / "opencode-choice.json").exists(),
+               binary_silent)
+        saved_no_prompt = os.environ.get("COMPUTER_USE_NO_OPENCODE_PROMPT")
+        os.environ["COMPUTER_USE_NO_OPENCODE_PROMPT"] = "1"
+        try:
+            tools_no_prompt = res_root / "choice-no-prompt"
+            binary_no_prompt = launcher.resolve_opencode_for_launch(
+                res_root, tools_no_prompt, interactive=True, ask=reject_ask
+            )
+            record("COMPUTER_USE_NO_OPENCODE_PROMPT suppresses the chooser",
+                   launcher._opencode_version(binary_no_prompt) == "2.5.1"
+                   and not (tools_no_prompt / "opencode-choice.json").exists(),
+                   binary_no_prompt)
+        finally:
+            if saved_no_prompt is None:
+                os.environ.pop("COMPUTER_USE_NO_OPENCODE_PROMPT", None)
+            else:
+                os.environ["COMPUTER_USE_NO_OPENCODE_PROMPT"] = saved_no_prompt
+
+        # Recommendation change: decline is remembered for that version only.
+        def seed_old_choice(tools, version="2.3.2", seen="2.4.0"):
+            state = launcher._new_opencode_preference(version, "version", action="select")
+            state["history"][-1]["recommended"] = seen
+            state["seenRecommended"] = seen
+            launcher.save_opencode_preference(tools, state)
+            write_fake_opencode(Path(tools) / "opencode" / "opencode", version)
+            return state
+
+        tools_decline = res_root / "choice-decline"
+        seed_old_choice(tools_decline)
+        warnings.clear()
+        output_lines.clear()
+        ask, prompts, left = make_ask("n")
+        binary_declined = launcher.resolve_opencode_for_launch(
+            res_root, tools_decline, interactive=True, ask=ask
+        )
+        state_declined = read_choice(tools_decline)
+        output_text = "\n".join(output_lines)
+        record("Changed recommendation prompts once and remembers a decline",
+               launcher._opencode_version(binary_declined) == "2.3.2"
+               and "OpenCode recommendation changed" in output_text
+               and any("Switch to v2.5.1? [y/N]" in item for item in prompts)
+               and state_declined["version"] == "2.3.2"
+               and state_declined["seenRecommended"] == "2.5.1"
+               and "2.5.1" in state_declined["declinedRecommended"]
+               and state_declined["history"][-1]["action"] == "decline"
+               and state_declined["history"][-1]["from"] == "2.3.2"
+               and state_declined["history"][-1]["to"] == "2.3.2",
+               str(state_declined))
+        declined_history_len = len(state_declined["history"])
+        binary_declined_again = launcher.resolve_opencode_for_launch(
+            res_root, tools_decline, interactive=True, ask=reject_ask
+        )
+        record("Declined recommendation is not asked again on later launches",
+               launcher._opencode_version(binary_declined_again) == "2.3.2"
+               and len(read_choice(tools_decline)["history"]) == declined_history_len,
+               binary_declined_again)
+
+        # Accepting the recommendation switches and saves history.
+        tools_accept = res_root / "choice-accept"
+        seed_old_choice(tools_accept)
+        warnings.clear()
+        ask, prompts, left = make_ask("y")
+        binary_accepted = launcher.resolve_opencode_for_launch(
+            res_root, tools_accept, interactive=True, ask=ask
+        )
+        state_accepted = read_choice(tools_accept)
+        record("Accepting a changed recommendation installs and remembers the new version",
+               launcher._opencode_version(binary_accepted) == "2.5.1"
+               and state_accepted["version"] == "2.5.1"
+               and state_accepted["source"] == "version"
+               and state_accepted["seenRecommended"] == "2.5.1"
+               and state_accepted["history"][-1]["action"] == "switch"
+               and state_accepted["history"][-1]["from"] == "2.3.2"
+               and state_accepted["history"][-1]["to"] == "2.5.1",
+               str(state_accepted))
+
+        # Failed install of the recommendation keeps current choice and asks later.
+        tools_rec_fail = res_root / "choice-rec-fail"
+        seed_old_choice(tools_rec_fail)
+        warnings.clear()
+        available_versions.discard("2.5.1")
+        try:
+            ask, prompts, left = make_ask("y")
+            binary_rec_failed = launcher.resolve_opencode_for_launch(
+                res_root, tools_rec_fail, interactive=True, ask=ask
+            )
+            state_rec_failed = read_choice(tools_rec_fail)
+            failed_ok = (
+                launcher._opencode_version(binary_rec_failed) == "2.3.2"
+                and state_rec_failed["version"] == "2.3.2"
+                and state_rec_failed["seenRecommended"] == "2.4.0"
+                and len(state_rec_failed["history"]) == 1
+                and any("Could not install recommended OpenCode v2.5.1" in item
+                        for item in warnings)
+            )
+            warnings.clear()
+            ask, prompts, left = make_ask("n")
+            binary_rec_failed_retry = launcher.resolve_opencode_for_launch(
+                res_root, tools_rec_fail, interactive=True, ask=ask
+            )
+            state_rec_failed_retry = read_choice(tools_rec_fail)
+            record("Failed recommendation install keeps the choice and asks again later",
+                   failed_ok
+                   and launcher._opencode_version(binary_rec_failed_retry) == "2.3.2"
+                   and "2.5.1" in state_rec_failed_retry["declinedRecommended"],
+                   " | ".join(warnings))
+        finally:
+            available_versions.add("2.5.1")
+
+        # A later recommendation change prompts again after an earlier decline.
+        tools_new_rec = res_root / "choice-new-rec"
+        seed_old_choice(tools_new_rec, seen="2.5.1")
+        old_state = read_choice(tools_new_rec)
+        old_state["declinedRecommended"] = ["2.5.1"]
+        launcher.save_opencode_preference(tools_new_rec, old_state)
+        saved_version = launcher.OPENCODE_VERSION
+        launcher.OPENCODE_VERSION = "2.5.2"
+        try:
+            ask, prompts, left = make_ask("y")
+            binary_new_rec = launcher.resolve_opencode_for_launch(
+                res_root, tools_new_rec, interactive=True, ask=ask
+            )
+            state_new_rec = read_choice(tools_new_rec)
+            record("A newer recommendation prompts again despite an older decline",
+                   launcher._opencode_version(binary_new_rec) == "2.5.2"
+                   and state_new_rec["version"] == "2.5.2"
+                   and state_new_rec["seenRecommended"] == "2.5.2"
+                   and "2.5.1" in state_new_rec["declinedRecommended"]
+                   and any("Switch to v2.5.2? [y/N]" in item for item in prompts),
+                   str(state_new_rec))
+        finally:
+            launcher.OPENCODE_VERSION = saved_version
+
+        # vendor/ stays highest priority and is never modified.
+        tools_vendor = res_root / "choice-vendor"
+        seed_old_choice(tools_vendor, version="2.6.2")
+        state_vendor_before = (tools_vendor / "opencode-choice.json").read_text(encoding="utf-8")
+        write_fake_opencode(vendor, "9.9.9")
+        warnings.clear()
+        binary_vendor = launcher.resolve_opencode_for_launch(
+            res_root, tools_vendor, interactive=True,
+            requested_version="2.3.2", ask=reject_ask,
+        )
+        record("vendor/ OpenCode wins over saved choice and explicit version without prompt",
+               binary_vendor == str(vendor)
+               and (tools_vendor / "opencode-choice.json").read_text(encoding="utf-8")
+               == state_vendor_before
+               and any("using the vendor copy" in item for item in warnings),
+               binary_vendor)
+        vendor.unlink()
+
+        # Corrupt preference is ignored with a warning and repaired by the chooser.
+        tools_corrupt = res_root / "choice-corrupt"
+        tools_corrupt.mkdir(parents=True, exist_ok=True)
+        (tools_corrupt / "opencode-choice.json").write_text("{not json", encoding="utf-8")
+        warnings.clear()
+        ask, prompts, left = make_ask("1")
+        binary_corrupt = launcher.resolve_opencode_for_launch(
+            res_root, tools_corrupt, interactive=True, ask=ask
+        )
+        state_corrupt = read_choice(tools_corrupt)
+        record("Corrupt preference warns, resets, and is repaired by the chooser",
+               launcher._opencode_version(binary_corrupt) == "2.5.1"
+               and state_corrupt["version"] == "2.5.1"
+               and any("Could not read OpenCode preference" in item for item in warnings),
+               " | ".join(warnings))
+
+        # Status shows recommendation, saved choice, and history.
+        saved_root = launcher.ROOT
+        saved_tools = launcher.TOOLS
+        try:
+            launcher.ROOT = res_root
+            launcher.TOOLS = tools_custom
+            output_lines.clear()
+            launcher.show_opencode_status()
+            status_text = "\n".join(output_lines)
+            record("Status prints OpenCode recommendation, saved choice, and history",
+                   "OpenCode recommended: v2.5.1" in status_text
+                   and "OpenCode tested: v2.5.1" in status_text
+                   and "v2.3.2" in status_text
+                   and "OpenCode choice: v2.3.2" in status_text
+                   and "OpenCode history" in status_text
+                   and "v2.6.2 -> v2.3.2" in status_text,
+                   status_text[:240])
+            launcher.TOOLS = tools_decline
+            output_lines.clear()
+            launcher.show_opencode_status()
+            declined_status = "\n".join(output_lines)
+            record("Status shows a declined recommendation without asking again",
+                   "OpenCode choice: v2.3.2" in declined_status
+                   and "New recommended OpenCode" not in declined_status
+                   and "decline  v2.3.2 -> v2.3.2" in declined_status,
+                   declined_status[:240])
+        finally:
+            launcher.ROOT = saved_root
+            launcher.TOOLS = saved_tools
     finally:
         launcher.install_opencode = saved_install
         launcher.shutil.which = saved_which
         launcher.write_warn = saved_warn
+        launcher._write = saved_write
 
 
 def _load_helper(name: str):

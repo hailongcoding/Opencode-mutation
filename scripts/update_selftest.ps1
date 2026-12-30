@@ -71,6 +71,17 @@ foreach ($helperName in @(
     "Get-OpenCodeCacheInfo",
     "Install-OpenCode",
     "Resolve-OpenCode",
+    "Normalize-OpenCodeVersion",
+    "Read-OpenCodePreference",
+    "Save-OpenCodePreference",
+    "New-OpenCodePreference",
+    "Find-OpenCodePathInfo",
+    "Read-OpenCodeAnswer",
+    "Test-OpenCodeInteractive",
+    "Select-FirstOpenCode",
+    "Select-OpenCodeRecommendationUpdate",
+    "Resolve-OpenCodeForLaunch",
+    "Write-OpenCodeStatus",
     "Find-BundleCabinet",
     "Expand-CabinetFile",
     "Test-MicrosoftSignedFile",
@@ -1154,12 +1165,13 @@ class OpenCodeFake {
             $script:InstallCalls = 0
             $script:InstallMode = "success"
             function Install-OpenCode {
+                param([string]$Version = $script:OpenCodeVersion)
                 $script:InstallCalls++
                 if ($script:InstallMode -eq "fail") { throw "simulated offline" }
                 $dir = Join-Path $script:Tools "opencode"
                 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-                $target = Join-Path $dir ("opencode-" + $script:OpenCodeVersion + ".exe")
-                Write-FakeOpenCode $target $script:OpenCodeVersion
+                $target = Join-Path $dir ("opencode-" + $Version + ".exe")
+                Write-FakeOpenCode $target $Version
                 return $target
             }
 
@@ -1256,6 +1268,453 @@ class OpenCodeFake {
                 $missingFailed -and
                 $missingMessage -match 'LAUNCHER_FAIL: OpenCode is not available: simulated offline'
             ) $missingMessage
+
+            # ---- First-run choice, persistence, recommendation prompts -------
+            $script:OpenCodeRecommendedNote = "tested with Computer Use and shows free-tier limit reset times"
+            $script:OpenCodeKnownGood = @(
+                [pscustomobject]@{ Version = "2.5.1"; Note = "recommended; tested with 46 MCP tools; shows free-tier reset times" }
+                [pscustomobject]@{ Version = "2.3.2"; Note = "previous tested pin; 46 MCP tools" }
+            )
+            $script:AvailableOpenCodeVersions = @("2.5.1", "2.3.2", "2.5.2", "2.6.2")
+            $script:VersionInstallCalls = New-Object System.Collections.ArrayList
+
+            Check "Windows OpenCode version normalization accepts v-prefixed semver and rejects junk" (
+                (Normalize-OpenCodeVersion "v2.5.1") -eq "2.5.1" -and
+                (Normalize-OpenCodeVersion " 2.6.2-rc.1+build ") -eq "2.6.2-rc.1+build" -and
+                $null -eq (Normalize-OpenCodeVersion "2.5") -and
+                $null -eq (Normalize-OpenCodeVersion "latest")
+            )
+
+            function Install-OpenCode {
+                param([string]$Version = $script:OpenCodeVersion)
+                [void]$script:VersionInstallCalls.Add([pscustomobject]@{
+                    Tools = [string]$script:Tools
+                    Version = [string]$Version
+                })
+                if ($script:AvailableOpenCodeVersions -notcontains $Version) {
+                    throw "simulated unavailable release v$Version"
+                }
+                $dir = Join-Path $script:Tools "opencode"
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+                $target = Join-Path $dir ("opencode-" + $Version + ".exe")
+                Write-FakeOpenCode $target $Version
+                return $target
+            }
+
+            $script:AskQueue = New-Object System.Collections.Queue
+            $script:AskPrompts = New-Object System.Collections.ArrayList
+            $script:AskUnexpected = $false
+            $AskFn = {
+                param([string]$PromptText)
+                [void]$script:AskPrompts.Add([string]$PromptText)
+                if ($script:AskQueue.Count -eq 0) {
+                    $script:AskUnexpected = $true
+                    throw "unexpected prompt: $PromptText"
+                }
+                return [string]$script:AskQueue.Dequeue()
+            }
+            $RejectAsk = {
+                param([string]$PromptText)
+                $script:AskUnexpected = $true
+                throw "unexpected prompt: $PromptText"
+            }
+            function Set-AskAnswers {
+                param([string[]]$Answers)
+                $script:AskQueue.Clear()
+                $script:AskPrompts.Clear()
+                $script:AskUnexpected = $false
+                foreach ($answer in @($Answers)) {
+                    $script:AskQueue.Enqueue([string]$answer)
+                }
+            }
+            function Read-ChoiceState {
+                param([string]$ToolsDir)
+                return (Get-Content -LiteralPath (Join-Path $ToolsDir "opencode-choice.json") -Raw -Encoding UTF8 | ConvertFrom-Json)
+            }
+            function Get-ChoiceHistory {
+                param($State)
+                return ,@($State.history)
+            }
+            function New-SeededChoice {
+                param(
+                    [string]$ToolsDir,
+                    [string]$Version = "2.3.2",
+                    [string]$Seen = "2.4.0"
+                )
+                $script:Tools = $ToolsDir
+                $state = New-OpenCodePreference -Version $Version -Source "version" -Action "select"
+                $history = @($state.history)
+                $history[$history.Count - 1].recommended = $Seen
+                $state.seenRecommended = $Seen
+                $state.history = @($history)
+                $null = Save-OpenCodePreference $state
+                Write-FakeOpenCode (Join-Path $ToolsDir ("opencode\opencode-" + $Version + ".exe")) $Version
+            }
+
+            # Default Enter selects the recommended version.
+            $toolsRecommended = Join-Path $base "choice-recommended"
+            $script:Root = $resRoot
+            $script:Tools = $toolsRecommended
+            $env:PATH = $emptyPath
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @(" ")
+            $binaryRecommended = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $stateRecommended = Read-ChoiceState $toolsRecommended
+            $histRecommended = Get-ChoiceHistory $stateRecommended
+            $expectedRecommended = Join-Path $toolsRecommended "opencode\opencode-2.5.1.exe"
+            Check "Windows first-run default selects and remembers the recommended version" (
+                $binaryRecommended -eq $expectedRecommended -and
+                (Get-OpenCodeVersion $binaryRecommended) -eq "2.5.1" -and
+                $stateRecommended.version -eq "2.5.1" -and
+                $stateRecommended.source -eq "version" -and
+                $stateRecommended.seenRecommended -eq "2.5.1" -and
+                $histRecommended.Count -eq 1 -and
+                $histRecommended[0].action -eq "select" -and
+                $histRecommended[0].to -eq "2.5.1" -and
+                $script:AskPrompts.Count -gt 0 -and
+                $script:AskPrompts[0] -match 'Select \[1\]' -and
+                -not $script:AskUnexpected
+            ) ("state=" + ($stateRecommended | ConvertTo-Json -Compress -Depth 5))
+
+            # Tested older version option.
+            $toolsOlder = Join-Path $base "choice-older"
+            $script:Tools = $toolsOlder
+            Set-AskAnswers @("2")
+            $binaryOlder = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $stateOlder = Read-ChoiceState $toolsOlder
+            Check "Windows first-run menu can pick a tested older version" (
+                (Get-OpenCodeVersion $binaryOlder) -eq "2.3.2" -and
+                $stateOlder.version -eq "2.3.2" -and
+                $stateOlder.source -eq "version" -and
+                -not $script:AskUnexpected
+            ) ([string]$binaryOlder)
+
+            # PATH option appears when opencode is on PATH and is remembered.
+            $toolsPath = Join-Path $base "choice-path"
+            $script:Tools = $toolsPath
+            $env:PATH = $resPath + ";" + $savedPath
+            $script:OpenCodeWarnings.Clear()
+            $installsBeforePath = $script:VersionInstallCalls.Count
+            Set-AskAnswers @("3")
+            $binaryPathChoice = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $statePath = Read-ChoiceState $toolsPath
+            Check "Windows first-run menu detects PATH opencode and remembers it" (
+                $binaryPathChoice -eq $pathFile -and
+                $script:VersionInstallCalls.Count -eq $installsBeforePath -and
+                $statePath.source -eq "path" -and
+                $statePath.path -eq $pathFile -and
+                $statePath.version -eq "2.6.7" -and
+                -not $script:AskUnexpected
+            ) ("state=" + ($statePath | ConvertTo-Json -Compress -Depth 5))
+            $pathHistoryCount = (Get-ChoiceHistory $statePath).Count
+            Set-AskAnswers @()
+            $binaryPathAgain = Resolve-OpenCodeForLaunch -Interactive -Ask $RejectAsk
+            $statePathAgain = Read-ChoiceState $toolsPath
+            Check "Windows saved PATH choice is reused without prompting or reinstalling" (
+                $binaryPathAgain -eq $pathFile -and
+                $script:VersionInstallCalls.Count -eq $installsBeforePath -and
+                (Get-ChoiceHistory $statePathAgain).Count -eq $pathHistoryCount -and
+                -not $script:AskUnexpected
+            ) ([string]$binaryPathAgain)
+
+            # Invalid menu choice warns and re-asks.
+            $env:PATH = $emptyPath
+            $toolsRetry = Join-Path $base "choice-retry"
+            $script:Tools = $toolsRetry
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @("99", "0", "1")
+            $binaryRetry = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $retryWarnings = $script:OpenCodeWarnings -join "`n"
+            Check "Windows invalid first-run menu choice warns and re-asks" (
+                (Get-OpenCodeVersion $binaryRetry) -eq "2.5.1" -and
+                $script:AskPrompts.Count -eq 3 -and
+                $retryWarnings -match "Invalid choice '99'" -and
+                $retryWarnings -match "Invalid choice '0'" -and
+                -not $script:AskUnexpected
+            ) $retryWarnings
+
+            # Custom version: invalid format, unavailable release, then success.
+            $toolsCustom = Join-Path $base "choice-custom"
+            $script:Tools = $toolsCustom
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @("3", "banana", "2.5", "9.9.8", "v2.6.2")
+            $binaryCustom = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $stateCustom = Read-ChoiceState $toolsCustom
+            $customWarnings = $script:OpenCodeWarnings -join "`n"
+            Check "Windows custom version rejects bad format and unavailable releases, then retries" (
+                (Get-OpenCodeVersion $binaryCustom) -eq "2.6.2" -and
+                $stateCustom.version -eq "2.6.2" -and
+                $stateCustom.source -eq "version" -and
+                (Get-ChoiceHistory $stateCustom).Count -eq 1 -and
+                $customWarnings -match "'banana' is not a valid version" -and
+                $customWarnings -match "'2.5' is not a valid version" -and
+                $customWarnings -match 'Could not install OpenCode v9\.9\.8' -and
+                $customWarnings -match 'simulated unavailable release v9\.9\.8' -and
+                -not $script:AskUnexpected
+            ) $customWarnings
+            $customHistoryCount = (Get-ChoiceHistory $stateCustom).Count
+            $installsBeforeReuse = $script:VersionInstallCalls.Count
+            Set-AskAnswers @()
+            $binaryCustomAgain = Resolve-OpenCodeForLaunch -Interactive -Ask $RejectAsk
+            $binaryCustomSilent = Resolve-OpenCodeForLaunch -Ask $RejectAsk
+            $stateCustomAgain = Read-ChoiceState $toolsCustom
+            Check "Windows saved custom version is reused without prompting or reinstalling" (
+                $binaryCustomAgain -eq $binaryCustom -and
+                $binaryCustomSilent -eq $binaryCustom -and
+                (Get-OpenCodeVersion $binaryCustomAgain) -eq "2.6.2" -and
+                $script:VersionInstallCalls.Count -eq $installsBeforeReuse -and
+                (Get-ChoiceHistory $stateCustomAgain).Count -eq $customHistoryCount -and
+                -not $script:AskUnexpected
+            ) ([string]$binaryCustomAgain)
+
+            # Blank custom input returns to the menu.
+            $toolsBlank = Join-Path $base "choice-blank"
+            $script:Tools = $toolsBlank
+            Set-AskAnswers @("3", " ", "1")
+            $binaryBlank = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $stateBlank = Read-ChoiceState $toolsBlank
+            Check "Windows blank custom version returns to the first-run menu" (
+                (Get-OpenCodeVersion $binaryBlank) -eq "2.5.1" -and
+                $stateBlank.version -eq "2.5.1" -and
+                (($script:AskPrompts -join "`n") -match 'Version \(blank to go back\)') -and
+                -not $script:AskUnexpected
+            ) ([string]$stateBlank.version)
+
+            # Explicit -OpenCodeVersion switch and failure handling.
+            $script:Tools = $toolsCustom
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @()
+            $binarySwitch = Resolve-OpenCodeForLaunch -Interactive -RequestedVersion "v2.3.2" -Ask $RejectAsk
+            $stateSwitch = Read-ChoiceState $toolsCustom
+            $switchHistory = Get-ChoiceHistory $stateSwitch
+            Check "Windows explicit OpenCode version switches, saves, and appends history" (
+                (Get-OpenCodeVersion $binarySwitch) -eq "2.3.2" -and
+                $stateSwitch.version -eq "2.3.2" -and
+                $stateSwitch.seenRecommended -eq "2.5.1" -and
+                $switchHistory.Count -eq $customHistoryCount + 1 -and
+                $switchHistory[$switchHistory.Count - 1].action -eq "switch" -and
+                $switchHistory[$switchHistory.Count - 1].from -eq "2.6.2" -and
+                $switchHistory[$switchHistory.Count - 1].to -eq "2.3.2" -and
+                -not $script:AskUnexpected
+            ) ([string]$stateSwitch.version)
+            $invalidSwitchFailed = $false
+            try {
+                $null = Resolve-OpenCodeForLaunch -Interactive -RequestedVersion "latest" -Ask $RejectAsk
+            } catch {
+                $invalidSwitchFailed = ([string]$_.Exception.Message) -match 'LAUNCHER_FAIL: Invalid OpenCode version'
+            }
+            $unavailableSwitchFailed = $false
+            try {
+                $null = Resolve-OpenCodeForLaunch -Interactive -RequestedVersion "9.9.7" -Ask $RejectAsk
+            } catch {
+                $unavailableSwitchFailed = ([string]$_.Exception.Message) -match 'LAUNCHER_FAIL: Could not install OpenCode v9\.9\.7'
+            }
+            $stateAfterBadSwitches = Read-ChoiceState $toolsCustom
+            Check "Windows invalid or unavailable explicit version fails without changing saved choice" (
+                $invalidSwitchFailed -and $unavailableSwitchFailed -and
+                $stateAfterBadSwitches.version -eq "2.3.2" -and
+                (Get-ChoiceHistory $stateAfterBadSwitches).Count -eq $customHistoryCount + 1
+            ) ("invalid=$invalidSwitchFailed unavailable=$unavailableSwitchFailed version=$($stateAfterBadSwitches.version)")
+
+            # Non-interactive first run writes no state; env suppresses prompts.
+            $toolsSilent = Join-Path $base "choice-silent"
+            $script:Tools = $toolsSilent
+            $binarySilent = Resolve-OpenCodeForLaunch -Ask $RejectAsk
+            Check "Windows non-interactive first run skips the chooser and writes no preference" (
+                (Get-OpenCodeVersion $binarySilent) -eq "2.5.1" -and
+                -not (Test-Path -LiteralPath (Join-Path $toolsSilent "opencode-choice.json")) -and
+                -not $script:AskUnexpected
+            ) ([string]$binarySilent)
+            $savedNoPromptEnv = $env:COMPUTER_USE_NO_OPENCODE_PROMPT
+            $env:COMPUTER_USE_NO_OPENCODE_PROMPT = "1"
+            try {
+                $toolsNoPrompt = Join-Path $base "choice-no-prompt"
+                $script:Tools = $toolsNoPrompt
+                $binaryNoPrompt = Resolve-OpenCodeForLaunch -Interactive -Ask $RejectAsk
+                Check "Windows COMPUTER_USE_NO_OPENCODE_PROMPT suppresses the chooser" (
+                    (Get-OpenCodeVersion $binaryNoPrompt) -eq "2.5.1" -and
+                    -not (Test-Path -LiteralPath (Join-Path $toolsNoPrompt "opencode-choice.json")) -and
+                    -not $script:AskUnexpected
+                ) ([string]$binaryNoPrompt)
+            } finally {
+                if ($null -eq $savedNoPromptEnv) {
+                    Remove-Item Env:\COMPUTER_USE_NO_OPENCODE_PROMPT -ErrorAction SilentlyContinue
+                } else {
+                    $env:COMPUTER_USE_NO_OPENCODE_PROMPT = $savedNoPromptEnv
+                }
+            }
+
+            # Recommendation change: decline is remembered for that version only.
+            $toolsDecline = Join-Path $base "choice-decline"
+            New-SeededChoice -ToolsDir $toolsDecline
+            $script:Tools = $toolsDecline
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @("n")
+            $binaryDeclined = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $stateDeclined = Read-ChoiceState $toolsDecline
+            $declinedHistory = Get-ChoiceHistory $stateDeclined
+            Check "Windows changed recommendation prompts once and remembers a decline" (
+                (Get-OpenCodeVersion $binaryDeclined) -eq "2.3.2" -and
+                (($script:AskPrompts -join "`n") -match 'Switch to v2\.5\.1\? \[y/N\]') -and
+                $stateDeclined.version -eq "2.3.2" -and
+                $stateDeclined.seenRecommended -eq "2.5.1" -and
+                (@($stateDeclined.declinedRecommended) -contains "2.5.1") -and
+                $declinedHistory[$declinedHistory.Count - 1].action -eq "decline" -and
+                $declinedHistory[$declinedHistory.Count - 1].from -eq "2.3.2" -and
+                $declinedHistory[$declinedHistory.Count - 1].to -eq "2.3.2" -and
+                -not $script:AskUnexpected
+            ) ("state=" + ($stateDeclined | ConvertTo-Json -Compress -Depth 5))
+            $declinedHistoryCount = $declinedHistory.Count
+            Set-AskAnswers @()
+            $binaryDeclinedAgain = Resolve-OpenCodeForLaunch -Interactive -Ask $RejectAsk
+            $stateDeclinedAgain = Read-ChoiceState $toolsDecline
+            Check "Windows declined recommendation is not asked again on later launches" (
+                (Get-OpenCodeVersion $binaryDeclinedAgain) -eq "2.3.2" -and
+                (Get-ChoiceHistory $stateDeclinedAgain).Count -eq $declinedHistoryCount -and
+                -not $script:AskUnexpected
+            ) ([string]$binaryDeclinedAgain)
+
+            # Accepting recommendation switches.
+            $toolsAccept = Join-Path $base "choice-accept"
+            New-SeededChoice -ToolsDir $toolsAccept
+            $script:Tools = $toolsAccept
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @("y")
+            $binaryAccepted = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $stateAccepted = Read-ChoiceState $toolsAccept
+            $acceptedHistory = Get-ChoiceHistory $stateAccepted
+            Check "Windows accepting a changed recommendation installs and remembers it" (
+                (Get-OpenCodeVersion $binaryAccepted) -eq "2.5.1" -and
+                $stateAccepted.version -eq "2.5.1" -and
+                $stateAccepted.source -eq "version" -and
+                $stateAccepted.seenRecommended -eq "2.5.1" -and
+                $acceptedHistory[$acceptedHistory.Count - 1].action -eq "switch" -and
+                $acceptedHistory[$acceptedHistory.Count - 1].from -eq "2.3.2" -and
+                $acceptedHistory[$acceptedHistory.Count - 1].to -eq "2.5.1" -and
+                -not $script:AskUnexpected
+            ) ([string]$stateAccepted.version)
+
+            # Failed recommendation install keeps choice and asks again later.
+            $toolsRecFail = Join-Path $base "choice-rec-fail"
+            New-SeededChoice -ToolsDir $toolsRecFail
+            $script:Tools = $toolsRecFail
+            $script:OpenCodeWarnings.Clear()
+            $script:AvailableOpenCodeVersions = @($script:AvailableOpenCodeVersions | Where-Object { $_ -ne "2.5.1" })
+            try {
+                Set-AskAnswers @("y")
+                $binaryRecFailed = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+                $stateRecFailed = Read-ChoiceState $toolsRecFail
+                $recFailWarnings = $script:OpenCodeWarnings -join "`n"
+                $recFailOk = (
+                    (Get-OpenCodeVersion $binaryRecFailed) -eq "2.3.2" -and
+                    $stateRecFailed.version -eq "2.3.2" -and
+                    $stateRecFailed.seenRecommended -eq "2.4.0" -and
+                    (Get-ChoiceHistory $stateRecFailed).Count -eq 1 -and
+                    $recFailWarnings -match 'Could not install recommended OpenCode v2\.5\.1'
+                )
+                $script:OpenCodeWarnings.Clear()
+                Set-AskAnswers @("n")
+                $binaryRecRetry = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+                $stateRecRetry = Read-ChoiceState $toolsRecFail
+                Check "Windows failed recommendation install keeps choice and asks again later" (
+                    $recFailOk -and
+                    (Get-OpenCodeVersion $binaryRecRetry) -eq "2.3.2" -and
+                    (@($stateRecRetry.declinedRecommended) -contains "2.5.1") -and
+                    -not $script:AskUnexpected
+                ) $recFailWarnings
+            } finally {
+                $script:AvailableOpenCodeVersions = @("2.5.1", "2.3.2", "2.5.2", "2.6.2")
+            }
+
+            # Newer recommendation prompts again after an older decline.
+            $toolsNewRec = Join-Path $base "choice-new-rec"
+            New-SeededChoice -ToolsDir $toolsNewRec -Seen "2.5.1"
+            $newRecState = Read-ChoiceState $toolsNewRec
+            $newRecState.declinedRecommended = @("2.5.1")
+            $null = Save-OpenCodePreference $newRecState
+            $script:Tools = $toolsNewRec
+            $savedRecommendation = $script:OpenCodeVersion
+            $script:OpenCodeVersion = "2.5.2"
+            try {
+                $script:OpenCodeWarnings.Clear()
+                Set-AskAnswers @("y")
+                $binaryNewRec = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+                $stateNewRec = Read-ChoiceState $toolsNewRec
+                Check "Windows newer recommendation prompts again despite older decline" (
+                    (Get-OpenCodeVersion $binaryNewRec) -eq "2.5.2" -and
+                    $stateNewRec.version -eq "2.5.2" -and
+                    $stateNewRec.seenRecommended -eq "2.5.2" -and
+                    (@($stateNewRec.declinedRecommended) -contains "2.5.1") -and
+                    (($script:AskPrompts -join "`n") -match 'Switch to v2\.5\.2\? \[y/N\]') -and
+                    -not $script:AskUnexpected
+                ) ([string]$stateNewRec.version)
+            } finally {
+                $script:OpenCodeVersion = $savedRecommendation
+            }
+
+            # vendor\ stays highest priority and is never modified.
+            $toolsVendor = Join-Path $base "choice-vendor"
+            New-SeededChoice -ToolsDir $toolsVendor -Version "2.6.2"
+            $script:Tools = $toolsVendor
+            $vendorChoiceBefore = Get-Content -LiteralPath (Join-Path $toolsVendor "opencode-choice.json") -Raw
+            Write-FakeOpenCode $vendorFile "9.9.9"
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @()
+            $vendorChoice = Resolve-OpenCodeForLaunch -Interactive -RequestedVersion "2.3.2" -Ask $RejectAsk
+            $vendorChoiceAfter = Get-Content -LiteralPath (Join-Path $toolsVendor "opencode-choice.json") -Raw
+            Check "Windows vendor OpenCode wins over saved choice and explicit version without prompt" (
+                $vendorChoice -eq $vendorFile -and
+                $vendorChoiceAfter -eq $vendorChoiceBefore -and
+                (($script:OpenCodeWarnings -join "`n") -match 'using the vendor copy') -and
+                -not $script:AskUnexpected
+            ) ([string]$vendorChoice)
+            Remove-Item -LiteralPath $vendorFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath ($vendorFile + ".ver") -Force -ErrorAction SilentlyContinue
+
+            # Corrupt preference is ignored and repaired by the chooser.
+            $toolsCorrupt = Join-Path $base "choice-corrupt"
+            New-Item -ItemType Directory -Force -Path $toolsCorrupt | Out-Null
+            Write-TextFile (Join-Path $toolsCorrupt "opencode-choice.json") "{not json"
+            $script:Tools = $toolsCorrupt
+            $script:OpenCodeWarnings.Clear()
+            Set-AskAnswers @("1")
+            $binaryCorrupt = Resolve-OpenCodeForLaunch -Interactive -Ask $AskFn
+            $stateCorrupt = Read-ChoiceState $toolsCorrupt
+            Check "Windows corrupt preference warns, resets, and is repaired by the chooser" (
+                (Get-OpenCodeVersion $binaryCorrupt) -eq "2.5.1" -and
+                $stateCorrupt.version -eq "2.5.1" -and
+                (($script:OpenCodeWarnings -join "`n") -match 'Could not read OpenCode preference') -and
+                -not $script:AskUnexpected
+            ) ($stateCorrupt.version)
+
+            # Status shows recommendation, saved choice, and history.
+            $savedStepBlock = (Get-Item Function:\Write-Step).ScriptBlock
+            $script:StatusSteps = New-Object System.Collections.ArrayList
+            function Write-Step { param([string]$Message) [void]$script:StatusSteps.Add([string]$Message) }
+            try {
+                $script:Tools = $toolsCustom
+                $statusHistory = [string](Write-OpenCodeStatus 6>&1 | Out-String)
+                $statusText = ($script:StatusSteps -join "`n") + "`n" + $statusHistory
+                Check "Windows status prints OpenCode recommendation, saved choice, and history" (
+                    $statusText -match 'OpenCode recommended: v2\.5\.1' -and
+                    $statusText -match 'OpenCode tested: v2\.5\.1' -and
+                    $statusText -match 'v2\.3\.2' -and
+                    $statusText -match 'OpenCode choice: v2\.3\.2' -and
+                    $statusText -match 'OpenCode history' -and
+                    $statusText -match 'v2\.6\.2 -> v2\.3\.2'
+                ) $statusText.Trim()
+                $script:StatusSteps.Clear()
+                $script:Tools = $toolsDecline
+                $declinedHistoryText = [string](Write-OpenCodeStatus 6>&1 | Out-String)
+                $declinedStatus = ($script:StatusSteps -join "`n") + "`n" + $declinedHistoryText
+                Check "Windows status shows a declined recommendation without asking again" (
+                    $declinedStatus -match 'OpenCode choice: v2\.3\.2' -and
+                    $declinedStatus -notmatch 'New recommended OpenCode' -and
+                    $declinedStatus -match 'decline\s+v2\.3\.2 -> v2\.3\.2'
+                ) $declinedStatus.Trim()
+            } finally {
+                Set-Item Function:\Write-Step -Value $savedStepBlock
+            }
         } finally {
             if ($null -eq $savedFakeEnv) {
                 Remove-Item Env:\FAKE_OPENCODE_VERSION -ErrorAction SilentlyContinue

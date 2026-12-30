@@ -7,9 +7,12 @@
 .DESCRIPTION
     Self-contained launcher. No Node, npm, or system Python is required:
 
-      1. Prefers OpenCode from vendor\, then a downloaded pinned copy in
-         .runtime\tools\, then downloads the official Windows binary once, and
-         finally falls back to PATH if downloading is unavailable.
+      1. Prefers OpenCode from vendor\, then your saved OpenCode choice
+         (selected on first run, or changed with -OpenCodeVersion), then
+         downloads the recommended pinned binary once, and finally falls back
+         to PATH if downloading is unavailable. The choice and its history are
+         kept in .runtime\tools\opencode-choice.json; when the launcher later
+         recommends a different version, you are asked once whether to switch.
       2. Finds uv the same way, then uses it to build .runtime\venv and install
          the native MCP dependencies. If a fresh Windows install lacks the
          Microsoft VC++ runtime DLLs (MFC/CRT) that pywin32 needs, the launcher
@@ -71,6 +74,13 @@
     toolchain portable (no npm/Node), but the first run still needs network for
     the private Python and Python packages unless a working .runtime is included.
 
+.PARAMETER OpenCodeVersion
+    Install and remember a specific OpenCode version (for example 2.5.1 or
+    v2.6.2), without waiting for the first-run chooser. Also accepted as
+    --opencode-version <version> or -OpenCodeVersion=<version> in the passthrough
+    arguments. The tested versions are listed by -Status; other versions are
+    allowed but reported as untested.
+
 .PARAMETER ReadOnly
     Start with inspection tools only (explore, snapshot, tree, screenshots, reads,
     waits). Every mouse, keyboard, window and launch action is blocked by the MCP
@@ -102,6 +112,8 @@
     .\Computer-Use.cmd -SelfTest
 .EXAMPLE
     .\Computer-Use.cmd -ReadOnly
+.EXAMPLE
+    .\Computer-Use.cmd -OpenCodeVersion 2.3.2
 .EXAMPLE
     .\Computer-Use.cmd pair
 .EXAMPLE
@@ -171,6 +183,8 @@ if ($env:COMPUTER_USE_READ_ONLY -match '^(1|true|yes|on)$') { $readOnlyMode = $t
 $noUpdateMode = $NoUpdate.IsPresent
 $directoryArgument = $null
 $directoryError = ""
+$requestedOpenCodeVersion = $null
+$openCodeVersionError = ""
 $filteredArgs = @()
 $rawArgs = @($OpenCodeArgs)
 for ($index = 0; $index -lt $rawArgs.Count; $index++) {
@@ -181,6 +195,15 @@ for ($index = 0; $index -lt $rawArgs.Count; $index++) {
         $noUpdateMode = $true
     } elseif ($argument -ieq "--status") {
         $Status = $true
+    } elseif ($argument -ieq "-OpenCodeVersion" -or $argument -ieq "--opencode-version") {
+        if ($index + 1 -ge $rawArgs.Count) {
+            $openCodeVersionError = "-OpenCodeVersion requires a version."
+            break
+        }
+        $requestedOpenCodeVersion = [string]$rawArgs[$index + 1]
+        $index++
+    } elseif ($argument -match '^-{1,2}(?:opencode-version|opencodeversion)=(.+)$') {
+        $requestedOpenCodeVersion = $matches[1]
     } elseif ($argument -ieq "-Directory" -or $argument -ieq "--directory") {
         if ($index + 1 -ge $rawArgs.Count) {
             $directoryError = "-Directory requires a folder path."
@@ -214,6 +237,14 @@ $script:RepoSlug = "hailongcoding/Opencode-mutation"
 # Pinned toolchain. There is intentionally no update command; change these only
 # when you are prepared to re-test the whole stack.
 $script:OpenCodeVersion = "2.5.1"
+$script:OpenCodeRecommendedNote = "tested with Computer Use and shows free-tier limit reset times"
+# Curated versions tested with this launcher. Keep in sync with
+# OPENCODE_KNOWN_GOOD in launcher_linux.py. Entering another version is still
+# allowed, but it is marked as untested.
+$script:OpenCodeKnownGood = @(
+    [pscustomobject]@{ Version = "2.5.1"; Note = "recommended; tested with 46 MCP tools; shows free-tier reset times" }
+    [pscustomobject]@{ Version = "2.3.2"; Note = "previous tested pin; 46 MCP tools" }
+)
 $script:UvVersion = "0.11.28"
 $script:LastExitCode = 0
 $script:OpenCode = $null
@@ -589,6 +620,7 @@ function Show-LauncherStatus {
     Write-Host ""
     Write-Host "  Launcher status" -ForegroundColor Cyan
     Write-Host "  ---------------" -ForegroundColor DarkCyan
+    Write-OpenCodeStatus
 
     $baseline = Read-UpdateManifest $script:BaselinePath
     $source = "local baseline"
@@ -861,6 +893,7 @@ function Update-ReleaseFolder {
 }
 
 if ($directoryError) { Fail $directoryError }
+if ($openCodeVersionError) { Fail $openCodeVersionError }
 
 # PowerShell 5.1 turns native stderr into a terminating error when
 # ErrorActionPreference is Stop (uv, pip, curl and opencode all write there).
@@ -1379,28 +1412,29 @@ function Get-OpenCodeVersion {
 }
 
 function Get-OpenCodeCacheInfo {
+    param([string]$Version = $script:OpenCodeVersion)
     # Windows locks a running .exe, so new downloads use a version-named file
     # (opencode-<version>.exe). The legacy opencode.exe is still accepted and
     # remains the stale-cache fallback for older installs.
     $dir = Join-Path $script:Tools "opencode"
-    $pinned = Join-Path $dir ("opencode-" + $script:OpenCodeVersion + ".exe")
+    $pinned = Join-Path $dir ("opencode-" + $Version + ".exe")
     $legacy = Join-Path $dir "opencode.exe"
     $stalePath = $null
     $staleVersion = $null
     foreach ($candidate in @($pinned, $legacy)) {
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        $version = Get-OpenCodeVersion $candidate
-        if ($version -eq $script:OpenCodeVersion) {
+        $foundVersion = Get-OpenCodeVersion $candidate
+        if ($foundVersion -eq $Version) {
             return [pscustomobject]@{
                 Pinned        = $candidate
-                PinnedVersion = $version
+                PinnedVersion = $foundVersion
                 Stale         = $null
                 StaleVersion  = $null
             }
         }
-        if ($version -and (-not $staleVersion -or [version]$version -gt [version]$staleVersion)) {
+        if ($foundVersion -and (-not $staleVersion -or [version]$foundVersion -gt [version]$staleVersion)) {
             $stalePath = $candidate
-            $staleVersion = $version
+            $staleVersion = $foundVersion
         }
     }
     return [pscustomobject]@{
@@ -1412,7 +1446,8 @@ function Get-OpenCodeCacheInfo {
 }
 
 function Install-OpenCode {
-    $version = $script:OpenCodeVersion
+    param([string]$Version = $script:OpenCodeVersion)
+    $version = $Version
     $asset = "opencode-windows-x64.zip"
     $base = "https://github.com/anomalyco/opencode/releases/download/v$version"
 
@@ -1454,8 +1489,15 @@ function Install-OpenCode {
 }
 
 function Resolve-OpenCode {
+    param(
+        [string]$Version = $script:OpenCodeVersion,
+        [switch]$NoVendor,
+        [switch]$NoFallback
+    )
+    $Version = Normalize-OpenCodeVersion $Version
+    if (-not $Version) { throw "Invalid OpenCode version." }
     $vendor = Join-Path $script:Root "vendor\opencode\opencode.exe"
-    if (Test-Path -LiteralPath $vendor -PathType Leaf) {
+    if (-not $NoVendor -and (Test-Path -LiteralPath $vendor -PathType Leaf)) {
         $vendorVersion = Get-OpenCodeVersion $vendor
         if ($vendorVersion -and $vendorVersion -ne $script:OpenCodeVersion) {
             Write-Warn "vendor\opencode\opencode.exe reports v$vendorVersion, expected pinned v$($script:OpenCodeVersion); using the vendor copy."
@@ -1463,7 +1505,7 @@ function Resolve-OpenCode {
         return $vendor
     }
 
-    $cache = Get-OpenCodeCacheInfo
+    $cache = Get-OpenCodeCacheInfo -Version $Version
     if ($cache.Pinned) { return $cache.Pinned }
     $cached = $cache.Stale
     $cachedVersion = $cache.StaleVersion
@@ -1472,13 +1514,20 @@ function Resolve-OpenCode {
     # releases (v2.6.0+) hide free-tier reset times, while the pin shows them.
     $installError = $null
     try {
-        return (Install-OpenCode)
+        return (Install-OpenCode -Version $Version)
     } catch {
         $installError = $_.Exception.Message
     }
 
+    if ($NoFallback) { throw $installError }
+
+    $installLabel = if ($Version -eq $script:OpenCodeVersion) {
+        "pinned OpenCode v$Version"
+    } else {
+        "OpenCode v$Version"
+    }
     if ($cachedVersion) {
-        Write-Warn "Could not download pinned OpenCode v$($script:OpenCodeVersion): $installError"
+        Write-Warn "Could not download ${installLabel}: $installError"
         Write-Warn "Using cached OpenCode v$cachedVersion at $cached."
         return $cached
     }
@@ -1487,12 +1536,506 @@ function Resolve-OpenCode {
     if ($onPath) {
         $pathVersion = Get-OpenCodeVersion $onPath.Source
         if (-not $pathVersion) { $pathVersion = "unknown version" }
-        Write-Warn "Could not download pinned OpenCode v$($script:OpenCodeVersion): $installError"
+        Write-Warn "Could not download ${installLabel}: $installError"
         Write-Warn "Falling back to PATH opencode ($pathVersion) at $($onPath.Source)."
         return $onPath.Source
     }
 
     Fail "OpenCode is not available: $installError`n  Install OpenCode, place opencode.exe in vendor\opencode\, or retry with network access."
+}
+
+function Normalize-OpenCodeVersion {
+    param([string]$Value)
+    $text = ([string]$Value).Trim()
+    if ($text -match '^[vV](.+)$') { $text = $Matches[1] }
+    if ($text -match '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+        return $text
+    }
+    return $null
+}
+
+function Read-OpenCodePreference {
+    $path = Join-Path $script:Tools "opencode-choice.json"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $data = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $data -or $data -isnot [System.Management.Automation.PSCustomObject]) {
+            throw "expected a JSON object"
+        }
+        $source = ([string]$data.source).Trim().ToLowerInvariant()
+        $rawVersion = ([string]$data.version).Trim()
+        $version = Normalize-OpenCodeVersion $rawVersion
+        if ($source -eq "version") {
+            if (-not $version) { throw "invalid version '$rawVersion'" }
+        } elseif ($source -eq "path") {
+            if (-not $version) {
+                if ($rawVersion) { $version = $rawVersion } else { $version = "unknown" }
+            }
+        } else {
+            throw "invalid source '$source'"
+        }
+        $declined = @()
+        if ($data.declinedRecommended) {
+            $declined = @($data.declinedRecommended | ForEach-Object { [string]$_ })
+        }
+        $history = @()
+        if ($data.history) { $history = @($data.history) }
+        $savedPath = $null
+        if ($null -ne $data.path -and [string]$data.path) { $savedPath = [string]$data.path }
+        $seen = $null
+        if ($null -ne $data.seenRecommended) { $seen = [string]$data.seenRecommended }
+        return [pscustomobject]@{
+            version             = $version
+            source              = $source
+            path                = $savedPath
+            seenRecommended     = $seen
+            declinedRecommended = @($declined)
+            history             = @($history)
+        }
+    } catch {
+        Write-Warn "Could not read OpenCode preference ${path}: $($_.Exception.Message); ignoring it."
+        return $null
+    }
+}
+
+function Save-OpenCodePreference {
+    param($Preference)
+    $path = Join-Path $script:Tools "opencode-choice.json"
+    $temporary = "$path.tmp-$([guid]::NewGuid().ToString('N'))"
+    try {
+        New-Item -ItemType Directory -Force -Path $script:Tools | Out-Null
+        $json = $Preference | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText($temporary, ($json + "`n"), (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $temporary -Destination $path -Force
+        return $true
+    } catch {
+        Write-Warn "Could not save OpenCode preference ${path}: $($_.Exception.Message)"
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+}
+
+function New-OpenCodePreference {
+    param(
+        [string]$Version,
+        [string]$Source,
+        $Previous = $null,
+        [string]$SavedPath = $null,
+        [string]$Action = "select"
+    )
+    $history = New-Object System.Collections.ArrayList
+    if ($Previous -and $Previous.history) {
+        foreach ($entry in @($Previous.history)) { [void]$history.Add($entry) }
+    }
+    $entry = [ordered]@{
+        at          = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        action      = $Action
+        to          = $Version
+        source      = $Source
+        recommended = $script:OpenCodeVersion
+    }
+    if ($Previous -and $Previous.version) { $entry["from"] = [string]$Previous.version }
+    [void]$history.Add([pscustomobject]$entry)
+    while ($history.Count -gt 25) { $history.RemoveAt(0) }
+    $declined = @()
+    if ($Previous -and $Previous.declinedRecommended) {
+        $declined = @($Previous.declinedRecommended)
+    }
+    return [pscustomobject]@{
+        version             = $Version
+        source              = $Source
+        path                = $SavedPath
+        seenRecommended     = $script:OpenCodeVersion
+        declinedRecommended = @($declined)
+        history             = @($history)
+    }
+}
+
+function Find-OpenCodePathInfo {
+    $onPath = Get-Command opencode -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $onPath) { return $null }
+    $foundVersion = Get-OpenCodeVersion $onPath.Source
+    return [pscustomobject]@{ Path = [string]$onPath.Source; Version = $foundVersion }
+}
+
+function Read-OpenCodeAnswer {
+    param([string]$PromptText, [scriptblock]$Ask = $null)
+    try {
+        if ($Ask) { return [string](& $Ask $PromptText) }
+        return [string](Read-Host $PromptText)
+    } catch {
+        return $null
+    }
+}
+
+function Test-OpenCodeInteractive {
+    if ($env:COMPUTER_USE_NO_OPENCODE_PROMPT -match '^(1|true|yes|on)$') { return $false }
+    try {
+        if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) { return $false }
+    } catch {
+        return $false
+    }
+    return $true
+}
+
+function Select-FirstOpenCode {
+    param(
+        $PathInfo = $null,
+        [scriptblock]$Ask = $null,
+        $Previous = $null
+    )
+    if ($null -eq $PathInfo) { $PathInfo = Find-OpenCodePathInfo }
+    while ($true) {
+        $options = New-Object System.Collections.ArrayList
+        [void]$options.Add([pscustomobject]@{
+            Kind  = "recommended"
+            Value = $script:OpenCodeVersion
+            Label = "Recommended - v$($script:OpenCodeVersion): $($script:OpenCodeRecommendedNote)"
+        })
+        $seen = @($script:OpenCodeVersion)
+        foreach ($known in @($script:OpenCodeKnownGood)) {
+            $normalized = Normalize-OpenCodeVersion $known.Version
+            if (-not $normalized -or $seen -contains $normalized) { continue }
+            $seen += $normalized
+            [void]$options.Add([pscustomobject]@{
+                Kind  = "version"
+                Value = $normalized
+                Label = "Tested older - v${normalized}: $($known.Note)"
+            })
+        }
+        if ($PathInfo -and $PathInfo.Path) {
+            $pathVersion = if ($PathInfo.Version) { $PathInfo.Version } else { "unknown version" }
+            [void]$options.Add([pscustomobject]@{
+                Kind  = "path"
+                Value = [string]$PathInfo.Path
+                Label = "Use OpenCode on PATH - v${pathVersion}: $($PathInfo.Path)"
+            })
+        }
+        [void]$options.Add([pscustomobject]@{
+            Kind  = "custom"
+            Value = $null
+            Label = "Enter a specific version (for example 2.5.1 or v2.6.2)"
+        })
+
+        Write-Host ""
+        Write-Host "  OpenCode setup (first run)" -ForegroundColor Cyan
+        Write-Host "  Recommended: v$($script:OpenCodeVersion) - $($script:OpenCodeRecommendedNote)" -ForegroundColor DarkGray
+        for ($i = 0; $i -lt $options.Count; $i++) {
+            Write-Host ("    [{0}] {1}" -f ($i + 1), $options[$i].Label)
+        }
+        $answer = Read-OpenCodeAnswer "  Select [1]: " $Ask
+        if ($null -eq $answer) { throw "OpenCode version selection cancelled." }
+        $answer = $answer.Trim()
+        if (-not $answer) { $answer = "1" }
+        $choiceIndex = 0
+        if (-not [int]::TryParse($answer, [ref]$choiceIndex) -or
+            $choiceIndex -lt 1 -or $choiceIndex -gt $options.Count) {
+            Write-Warn "Invalid choice '$answer'. Enter a number from 1 to $($options.Count)."
+            continue
+        }
+        $choice = $options[$choiceIndex - 1]
+        if ($choice.Kind -eq "path") {
+            $chosenPath = [string]$choice.Value
+            if (-not $chosenPath -or -not (Test-Path -LiteralPath $chosenPath -PathType Leaf)) {
+                Write-Warn "PATH OpenCode is no longer available at $chosenPath."
+                $PathInfo = Find-OpenCodePathInfo
+                continue
+            }
+            $actual = Get-OpenCodeVersion $chosenPath
+            if (-not $actual) { $actual = "unknown" }
+            $action = if ($Previous) { "reselect" } else { "select" }
+            $pref = New-OpenCodePreference -Version $actual -Source "path" -Previous $Previous -SavedPath $chosenPath -Action $action
+            return [pscustomobject]@{ Preference = $pref; Binary = $chosenPath }
+        }
+        if ($choice.Kind -eq "custom") {
+            $goBack = $false
+            while (-not $goBack) {
+                $raw = Read-OpenCodeAnswer "  Version (blank to go back): " $Ask
+                if ($null -eq $raw) { throw "OpenCode version selection cancelled." }
+                if (-not $raw.Trim()) { $goBack = $true; break }
+                $version = Normalize-OpenCodeVersion $raw
+                if (-not $version) {
+                    Write-Warn "'$($raw.Trim())' is not a valid version; expected something like 2.5.1."
+                    continue
+                }
+                if ($seen -notcontains $version) {
+                    Write-Step "OpenCode v$version is not in this launcher's tested list; trying it anyway."
+                }
+                $binary = $null
+                $errorText = $null
+                try {
+                    $binary = Resolve-OpenCode -Version $version -NoVendor -NoFallback
+                } catch {
+                    $errorText = $_.Exception.Message
+                }
+                if ($binary) {
+                    $action = if ($Previous) { "update" } else { "select" }
+                    $pref = New-OpenCodePreference -Version $version -Source "version" -Previous $Previous -Action $action
+                    return [pscustomobject]@{ Preference = $pref; Binary = $binary }
+                }
+                Write-Warn "Could not install OpenCode v${version}: $errorText"
+                Write-Step "Check the version number and network, or enter another version."
+            }
+            continue
+        }
+        $version = [string]$choice.Value
+        $binary = $null
+        $errorText = $null
+        try {
+            $binary = Resolve-OpenCode -Version $version -NoVendor -NoFallback
+        } catch {
+            $errorText = $_.Exception.Message
+        }
+        if ($binary) {
+            $action = if ($Previous) { "update" } else { "select" }
+            $pref = New-OpenCodePreference -Version $version -Source "version" -Previous $Previous -Action $action
+            return [pscustomobject]@{ Preference = $pref; Binary = $binary }
+        }
+        Write-Warn "Could not install OpenCode v${version}: $errorText"
+        Write-Step "Choose another option, retry, or press Ctrl+C to cancel."
+    }
+}
+
+function Select-OpenCodeRecommendationUpdate {
+    param(
+        $State,
+        [string]$CurrentVersion,
+        [scriptblock]$Ask = $null
+    )
+    $recommended = $script:OpenCodeVersion
+    Write-Host ""
+    Write-Host "  OpenCode recommendation changed" -ForegroundColor Cyan
+    Write-Host "  This launcher now recommends v${recommended}: $($script:OpenCodeRecommendedNote)" -ForegroundColor DarkGray
+    Write-Host "  You are using v${CurrentVersion}."
+    $answer = Read-OpenCodeAnswer "  Switch to v${recommended}? [y/N]: " $Ask
+    if ($null -eq $answer) { $answer = "" }
+    if ($answer.Trim().ToLowerInvariant() -in @("y", "yes")) {
+        $binary = $null
+        $errorText = $null
+        try {
+            $binary = Resolve-OpenCode -Version $recommended -NoVendor -NoFallback
+        } catch {
+            $errorText = $_.Exception.Message
+        }
+        if ($binary) {
+            $pref = New-OpenCodePreference -Version $recommended -Source "version" -Previous $State -Action "switch"
+            return [pscustomobject]@{ Preference = $pref; Binary = $binary; Switched = $true }
+        }
+        Write-Warn "Could not install recommended OpenCode v${recommended}: $errorText"
+        Write-Warn "Keeping v${CurrentVersion}; switch later with -OpenCodeVersion $recommended."
+        return [pscustomobject]@{ Preference = $State; Binary = $null; Switched = $false }
+    }
+    $declined = @()
+    if ($State.declinedRecommended) { $declined = @($State.declinedRecommended) }
+    if ($declined -notcontains $recommended) { $declined += $recommended }
+    if ($declined.Count -gt 10) { $declined = @($declined | Select-Object -Last 10) }
+    $history = @()
+    if ($State.history) { $history = @($State.history) }
+    $history += [pscustomobject][ordered]@{
+        at          = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        action      = "decline"
+        from        = $CurrentVersion
+        to          = $CurrentVersion
+        source      = [string]$State.source
+        recommended = $recommended
+    }
+    if ($history.Count -gt 25) { $history = @($history | Select-Object -Last 25) }
+    $pref = [pscustomobject]@{
+        version             = [string]$State.version
+        source              = [string]$State.source
+        path                = $State.path
+        seenRecommended     = $recommended
+        declinedRecommended = @($declined)
+        history             = @($history)
+    }
+    return [pscustomobject]@{ Preference = $pref; Binary = $null; Switched = $false }
+}
+
+function Resolve-OpenCodeForLaunch {
+    param(
+        [switch]$Interactive,
+        [string]$RequestedVersion = $null,
+        [scriptblock]$Ask = $null
+    )
+    if ($env:COMPUTER_USE_NO_OPENCODE_PROMPT -match '^(1|true|yes|on)$') {
+        $Interactive = $false
+    }
+    $vendor = Join-Path $script:Root "vendor\opencode\opencode.exe"
+    if (Test-Path -LiteralPath $vendor -PathType Leaf) { return Resolve-OpenCode }
+
+    $state = Read-OpenCodePreference
+    $pathInfo = Find-OpenCodePathInfo
+
+    if ($RequestedVersion) {
+        $requested = Normalize-OpenCodeVersion $RequestedVersion
+        if (-not $requested) {
+            Fail "Invalid OpenCode version '$RequestedVersion'. Use a version such as 2.5.1."
+        }
+        $binary = $null
+        try {
+            $binary = Resolve-OpenCode -Version $requested -NoVendor -NoFallback
+        } catch {
+            Fail "Could not install OpenCode v${requested}: $($_.Exception.Message)`n  Check the version number and network, then try again."
+        }
+        $action = if ($state) { "switch" } else { "select" }
+        $pref = New-OpenCodePreference -Version $requested -Source "version" -Previous $state -Action $action
+        $null = Save-OpenCodePreference $pref
+        Write-Ok "OpenCode preference saved: v$requested"
+        return $binary
+    }
+
+    if ($null -eq $state) {
+        if (-not $Interactive) { return Resolve-OpenCode }
+        $selection = $null
+        try {
+            $selection = Select-FirstOpenCode -PathInfo $pathInfo -Ask $Ask
+        } catch {
+            Fail $_.Exception.Message
+        }
+        $null = Save-OpenCodePreference $selection.Preference
+        Write-Ok "OpenCode preference saved: v$($selection.Preference.version) ($(Join-Path $script:Tools 'opencode-choice.json'))"
+        return $selection.Binary
+    }
+
+    $source = ([string]$state.source).ToLowerInvariant()
+    $binary = $null
+    $currentVersion = [string]$state.version
+    $selectedVersion = $null
+
+    if ($source -eq "path") {
+        $savedPath = [string]$state.path
+        if ($savedPath -and (Test-Path -LiteralPath $savedPath -PathType Leaf)) {
+            $binary = $savedPath
+            $liveVersion = Get-OpenCodeVersion $binary
+            if ($liveVersion) { $currentVersion = $liveVersion }
+        } else {
+            $missingPath = if ($savedPath) { $savedPath } else { "(none)" }
+            Write-Warn "Saved PATH OpenCode is missing: $missingPath"
+            if ($Interactive) {
+                $selection = $null
+                try {
+                    $selection = Select-FirstOpenCode -PathInfo $pathInfo -Ask $Ask -Previous $state
+                } catch {
+                    Fail $_.Exception.Message
+                }
+                $null = Save-OpenCodePreference $selection.Preference
+                return $selection.Binary
+            }
+            if ($pathInfo -and $pathInfo.Path) { return [string]$pathInfo.Path }
+            return Resolve-OpenCode
+        }
+    } elseif ($source -eq "version") {
+        $selectedVersion = Normalize-OpenCodeVersion $state.version
+        if (-not $selectedVersion) {
+            Write-Warn "OpenCode preference has an invalid version '$($state.version)'; resetting."
+            if ($Interactive) {
+                $selection = $null
+                try {
+                    $selection = Select-FirstOpenCode -PathInfo $pathInfo -Ask $Ask -Previous $state
+                } catch {
+                    Fail $_.Exception.Message
+                }
+                $null = Save-OpenCodePreference $selection.Preference
+                return $selection.Binary
+            }
+            return Resolve-OpenCode
+        }
+        $currentVersion = $selectedVersion
+    } else {
+        Write-Warn "OpenCode preference has an invalid source '$source'; resetting."
+        if ($Interactive) {
+            $selection = $null
+            try {
+                $selection = Select-FirstOpenCode -PathInfo $pathInfo -Ask $Ask -Previous $state
+            } catch {
+                Fail $_.Exception.Message
+            }
+            $null = Save-OpenCodePreference $selection.Preference
+            return $selection.Binary
+        }
+        return Resolve-OpenCode
+    }
+
+    $recommended = $script:OpenCodeVersion
+    $declined = @()
+    if ($state.declinedRecommended) { $declined = @($state.declinedRecommended) }
+    if ($Interactive -and
+        $currentVersion -ne $recommended -and
+        $declined -notcontains $recommended -and
+        [string]$state.seenRecommended -ne $recommended) {
+        $update = $null
+        try {
+            $update = Select-OpenCodeRecommendationUpdate -State $state -CurrentVersion $currentVersion -Ask $Ask
+        } catch {
+            $update = [pscustomobject]@{ Preference = $state; Binary = $null; Switched = $false }
+        }
+        if ($update.Switched -and $update.Binary) {
+            $null = Save-OpenCodePreference $update.Preference
+            Write-Ok "OpenCode switched to v$($update.Preference.version)."
+            return $update.Binary
+        }
+        $oldJson = $state | ConvertTo-Json -Depth 8 -Compress
+        $newJson = $update.Preference | ConvertTo-Json -Depth 8 -Compress
+        if ($oldJson -ne $newJson) {
+            $null = Save-OpenCodePreference $update.Preference
+        }
+    }
+
+    if ($source -eq "path" -and $binary) { return $binary }
+    if ($selectedVersion) { return Resolve-OpenCode -Version $selectedVersion -NoVendor }
+    return Resolve-OpenCode
+}
+
+function Write-OpenCodeStatus {
+    Write-Step "OpenCode recommended: v$($script:OpenCodeVersion) - $($script:OpenCodeRecommendedNote)"
+    $testedParts = @()
+    foreach ($known in @($script:OpenCodeKnownGood)) {
+        $testedParts += "v$($known.Version) ($($known.Note))"
+    }
+    Write-Step ("OpenCode tested: " + ($testedParts -join "; "))
+    $vendor = Join-Path $script:Root "vendor\opencode\opencode.exe"
+    if (Test-Path -LiteralPath $vendor -PathType Leaf) {
+        $vendorVersion = Get-OpenCodeVersion $vendor
+        if (-not $vendorVersion) { $vendorVersion = "unknown" }
+        Write-Step "OpenCode source: vendor\ copy v$vendorVersion (user-managed; never updated automatically)"
+        return
+    }
+    $preference = Read-OpenCodePreference
+    if (-not $preference) {
+        Write-Step "OpenCode choice: none yet (first interactive launch asks; -OpenCodeVersion X.Y.Z switches without prompting)"
+        return
+    }
+    if ($preference.source -eq "path") {
+        $savedPath = [string]$preference.path
+        $liveVersion = $null
+        if ($savedPath -and (Test-Path -LiteralPath $savedPath -PathType Leaf)) {
+            $liveVersion = Get-OpenCodeVersion $savedPath
+        }
+        if (-not $liveVersion) { $liveVersion = [string]$preference.version }
+        if (-not $liveVersion) { $liveVersion = "unknown" }
+        Write-Step "OpenCode choice: PATH v${liveVersion} ($savedPath)"
+    } else {
+        Write-Step "OpenCode choice: v$($preference.version) (saved in $(Join-Path $script:Tools 'opencode-choice.json'))"
+    }
+    $declined = @()
+    if ($preference.declinedRecommended) { $declined = @($preference.declinedRecommended) }
+    if ($preference.source -eq "version" -and
+        [string]$preference.version -ne $script:OpenCodeVersion -and
+        $declined -notcontains $script:OpenCodeVersion) {
+        Write-Step "New recommended OpenCode: v$($script:OpenCodeVersion) (asked once on the next interactive launch)"
+    }
+    $history = @()
+    if ($preference.history) { $history = @($preference.history) }
+    if ($history.Count -gt 0) {
+        Write-Step "OpenCode history ($($history.Count) event(s), latest first):"
+        $start = [Math]::Max(0, $history.Count - 3)
+        for ($i = $history.Count - 1; $i -ge $start; $i--) {
+            $entry = $history[$i]
+            $from = if ($entry.from) { [string]$entry.from } else { "?" }
+            Write-Host ("    {0}  {1}  v{2} -> v{3} [{4}; recommended v{5}]" -f
+                $entry.at, $entry.action, $from, $entry.to, $entry.source, $entry.recommended)
+        }
+    }
 }
 
 # --------------------------------------------------------------- uv
@@ -1612,7 +2155,12 @@ if (-not (Test-Path $script:Tools)) {
     New-Item -ItemType Directory -Force -Path $script:Tools | Out-Null
 }
 
-$script:OpenCode = Resolve-OpenCode
+if ($PrepareVendor) {
+    $script:OpenCode = Resolve-OpenCode
+} else {
+    $openCodeInteractive = (Test-OpenCodeInteractive) -and -not $SelfTest -and -not $PrintConfig -and -not $Status
+    $script:OpenCode = Resolve-OpenCodeForLaunch -Interactive:$openCodeInteractive -RequestedVersion $requestedOpenCodeVersion
+}
 $script:Uv = Resolve-Uv
 if (-not $script:Uv) {
     $script:Py = (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1)

@@ -145,7 +145,14 @@ cd C:\Users\Admin\projects\demo
 # or pick a different project folder / pass normal opencode flags through:
 .\Computer-Use.cmd -Directory C:\Users\Admin\projects\demo
 .\Computer-Use.cmd --prompt "Open Notepad and type hello"
+
+# switch the OpenCode version explicitly and remember it:
+.\Computer-Use.cmd -OpenCodeVersion 2.3.2
 ```
+
+The first interactive launch asks which OpenCode version to use (see
+**OpenCode versions and Computer Use** below), so you do not need to track
+upstream releases yourself.
 
 ### Linux: `Computer-Use.sh`
 
@@ -153,11 +160,14 @@ cd C:\Users\Admin\projects\demo
 mirrors `Computer-Use.cmd` / `scripts/Start-ComputerUse.ps1` and keeps the same
 runtime layout and guarantees:
 
-- Finds or downloads the pinned official Linux binaries (OpenCode 2.5.1 and uv
-  0.11.28, x64 or arm64, glibc or musl) into `.runtime/tools`, verifies
+- Finds or downloads the official Linux binaries (recommended OpenCode 2.5.1
+  and uv 0.11.28, x64 or arm64, glibc or musl) into `.runtime/tools`, verifies
   published SHA-256 checksums, and extracts them with Python's `tarfile`. The
-  pinned download is preferred over a global `opencode` on `PATH`; `PATH` is
-  only a fallback when the download fails.
+  first interactive launch lets you choose the recommended version, a tested
+  older version, a detected `opencode` on `PATH`, or a typed version; the
+  choice is remembered in `.runtime/tools/opencode-choice.json`. The saved
+  choice wins over `PATH`/downloads; `PATH` is only a fallback when the chosen
+  download is unavailable.
 - Uses uv to create a private uv-managed Python 3.12 in `.runtime/tools/python`
   and an isolated `.runtime/venv` with `mcp>=1.10,<2`, `pillow`, `python-xlib`,
   `mss` and `jeepney>=0.8` (a pure-Python D-Bus client for AT-SPI2). Nothing is
@@ -168,11 +178,12 @@ runtime layout and guarantees:
   `opencode --standalone [Directory] ...` from the project folder.
 - Supports the same modes as the Windows launcher:
   `--read-only`, `--no-update`, `--reinstall`, `--selftest`, `--prepare-vendor`,
-  `--print-config`, `--status`, `--directory PATH` / `--directory=PATH`,
+  `--print-config`, `--status`, `--opencode-version VERSION`,
+  `--directory PATH` / `--directory=PATH`,
   `--doctor` (prints the server's native capability JSON) (and the
   Windows-style `-ReadOnly`, `-NoUpdate`, `-Reinstall`, `-SelfTest`,
-  `-PrintConfig`, `-Status`, `-PrepareVendor`, `-Directory PATH`, `-Doctor`
-  aliases).
+  `-PrintConfig`, `-Status`, `-OpenCodeVersion VERSION`, `-PrepareVendor`,
+  `-Directory PATH`, `-Doctor` aliases).
 - Pair mode (`./Computer-Use.sh pair ...`) attaches the Linux MCP server to
   OpenCode's background service at runtime for the launch folder only, exactly
   like `Computer-Use.cmd pair` (including `COMPUTER_USE_PAIR_HOLD_SECONDS`).
@@ -196,6 +207,9 @@ runtime layout and guarantees:
 ./Computer-Use.sh --no-update
 ./Computer-Use.sh --status
 ./Computer-Use.sh --selftest
+
+# switch the OpenCode version explicitly and remember it
+./Computer-Use.sh --opencode-version 2.3.2
 
 # print native backend readiness as JSON (no token needed)
 ./Computer-Use.sh --no-update --doctor
@@ -260,7 +274,7 @@ Linux requirements and limits:
 - **Preserved vendor binaries:** `./Computer-Use.sh --prepare-vendor` copies the
   pinned Linux `opencode` and `uv` binaries into `vendor/opencode/opencode` and
   `vendor/uv/uv` (the Windows `.exe` names are separate; do not copy vendor
-  between OSes).
+  between OSes). A vendor copy always wins and skips the OpenCode chooser.
 - **Diagnostics:** `./Computer-Use.sh --doctor` and `runtime_status` report
   the selected backend, input method, capture source, X11/XTEST, Wayland
   display and tools, AT-SPI bus availability, clipboard, OCR and hold settings.
@@ -475,6 +489,7 @@ switches:
 | `-SelfTest` | Check the whole native surface without launching OpenCode: 46 tools, screenshots, clipboard (saved/restored), Unicode typing, annotated snapshots, scrollbar-aware `explore` mapping on a scrollable WinForms harness (no localized system dialogs), affordance `probe`, action receipts (visible change, canvas panel delta, no-op warning), canvas-style detection, per-app knowledge, element actions, tables/grids, combo selection, menus, file dialog, targeted scrolling, wait states, pause/release, launch/wait, and read-only enforcement |
 | `-NoUpdate` | Skip the GitHub auto-update check for this run |
 | `-PrintConfig` | Print the session-only OpenCode config as JSON and exit; the token is redacted, so you can verify the MCP entry and injected agent guide |
+| `-OpenCodeVersion <version>` | Install and remember a specific OpenCode version immediately (also `--opencode-version <version>`); other versions are allowed but marked untested |
 | `-PrepareVendor` | Copy portable OpenCode + uv into `vendor\` (toolchain only; Python and packages are still downloaded on first run) |
 
 An older install that still carries the previous agent packages can reclaim the
@@ -513,22 +528,65 @@ stack.
 (100 MB file limit). Use Git LFS, or ship the prepared folder as a zip / release
 asset instead of committing `vendor\`.
 
-Tool lookup order: `vendor\` → `.runtime\tools\` pinned cache → download the
-pinned OpenCode → older `.runtime\tools\` cache if the download fails → `PATH`
-as the last-resort fallback. The pinned OpenCode download therefore wins over a
-global `opencode` on `PATH`, while an offline machine can still reuse an
+Tool lookup order: `vendor\` → saved choice in
+`.runtime\tools\opencode-choice.json` (a selected version or a detected `PATH`
+binary) → cached/downloaded selected version (the recommended pin when no choice
+is saved) → older `.runtime\tools\` cache if the download fails → `PATH` as the
+last-resort fallback. The saved choice and recommended download therefore win
+over a global `opencode` on `PATH`, while an offline machine can still reuse an
 existing install. For uv, an existing `PATH` install is still reused when not
 cached.
 
+## OpenCode versions and Computer Use
+
+You do not need to follow upstream OpenCode releases to keep Computer Use
+working. On the first interactive launch the launcher lists what it knows to be
+compatible and remembers your answer in `.runtime\tools\opencode-choice.json`
+(launcher auto-updates never touch it):
+
+1. **Recommended** - OpenCode 2.5.1: tested with Computer Use and shows the
+   free-tier limit reset time (2.6.0+ removed it from the UI).
+2. **Tested older** - OpenCode 2.3.2: the previous tested pin with the 46-tool
+   Computer Use surface.
+3. **Use OpenCode on PATH** - shown only when an `opencode` binary is detected
+   on `PATH`; the menu shows its version and path.
+4. **Enter a specific version** - accepts `2.6.2` or `v2.6.2`; malformed or
+   unavailable versions show an error and ask again, and versions outside the
+   tested list are installed with an untested warning.
+
+The choice (version/source) and a bounded history of changes and declines are
+kept across launcher updates. If a later launcher changes its recommended
+OpenCode version, the next interactive launch asks once:
+
+```text
+Switch to v2.5.1? [y/N]
+```
+
+Declining is remembered for that recommendation (visible in `-Status` /
+`--status` history), so you are not asked repeatedly; a future recommendation
+can ask again. To switch immediately without waiting for a prompt, run
+`.\Computer-Use.cmd -OpenCodeVersion 2.3.2` (Windows) or
+`./Computer-Use.sh --opencode-version 2.3.2` (Linux); the `v` prefix is optional.
+Scripted/non-interactive runs (`-SelfTest`, `-Status`, `-PrintConfig`,
+`-PrepareVendor`, `--doctor`, redirected stdin, or
+`COMPUTER_USE_NO_OPENCODE_PROMPT=1`) skip all prompts and do not write a
+preference on first run.
+
+A `vendor\opencode\opencode.exe` / `vendor/opencode/opencode` copy is
+user-managed and always wins; the chooser is skipped while it exists. Delete it
+(or do not run `-PrepareVendor` / `--prepare-vendor`, which always copies the
+recommended pinned build) to choose another version.
+
 ## Version pinning and updates
 
-The toolchain is intentionally frozen to a known-good set: **OpenCode 2.5.1**,
-**uv 0.11.28**, and **Python 3.12**. Auto-update only advances this launcher
-repository's own scripts; it never swaps the OpenCode binary, uv or Python. The
-OpenCode binary and this MCP server were tested together, so silently swapping
-one component is more likely to break the MCP connection than to improve the
-setup. This pin stays on OpenCode 2.5.1 because later releases (2.6.0+) removed
-the free-tier limit reset time from the UI.
+The default recommended toolchain is a tested set: **OpenCode 2.5.1**,
+**uv 0.11.28**, and **Python 3.12**. OpenCode 2.5.1 stays the recommendation
+because later releases (2.6.0+) removed the free-tier limit reset time from the
+UI, and this binary was verified with the 46-tool MCP server. Auto-update only
+updates this launcher repository's own scripts; it never silently swaps the
+OpenCode binary, uv or Python. If a launcher update changes the recommended
+OpenCode version, the next interactive launch asks whether to switch and
+remembers the answer. uv and Python stay fixed.
 
 OpenCode still needs internet for models. The launcher's own files are checked
 against GitHub at startup: a git checkout is fast-forwarded only when it is
@@ -536,13 +594,18 @@ clean and behind, and a ZIP/release folder updates through `manifest.json` while
 keeping your edits (see **Launcher updates**). You can also update deliberately
 with `git pull` from <https://github.com/hailongcoding/Opencode-mutation>.
 
-If a newer OpenCode is genuinely required, treat it as a development change: edit
-the `$script:OpenCodeVersion` / `$script:UvVersion` constants in
-`scripts\Start-ComputerUse.ps1`, delete the corresponding files under `vendor\`,
-then run `-PrepareVendor`, `-SelfTest`, and verify the `computer` tools in a real
-session. Keep the previous folder so you can roll back. Do not run
-`opencode upgrade` against this portable copy; it assumes an installer-managed
-installation and bypasses the launcher's pins.
+If you need a different OpenCode, choose it in the prompt or pass
+`-OpenCodeVersion` / `--opencode-version`; the tested versions are shown by
+`-Status` / `--status`, and other versions are allowed with an untested
+warning. To change the launcher's default itself, treat it as a development
+change: update `$script:OpenCodeVersion`, `$script:OpenCodeKnownGood` and
+`$script:OpenCodeRecommendedNote` in `scripts\Start-ComputerUse.ps1` and
+`OPENCODE_VERSION`, `OPENCODE_KNOWN_GOOD` and `OPENCODE_RECOMMENDED_NOTE` in
+`scripts/launcher_linux.py`, delete the corresponding files under `vendor\`,
+then run `-PrepareVendor`, `-SelfTest`, the Linux self-tests, and verify the
+`computer` tools in a real session. Keep the previous folder so you can roll
+back. Do not run `opencode upgrade` against this portable copy; it assumes an
+installer-managed installation and bypasses the launcher's choices.
 
 ---
 
@@ -657,6 +720,9 @@ background process after detach.
 | Launcher or MCP server fails to start after local edits | `Computer-Use.cmd` checks `Start-ComputerUse.ps1`/`update_lib.ps1` syntax; the launcher self-checks `.ps1` files and `computer_use_mcp.py`. With local edits present it restores the latest verified GitHub release (or `.runtime\update\last.zip` offline) and backs up the edited files first |
 | ZIP folder says "no manifest baseline" | The download predates release tracking. Download one current release manually; later launches update automatically |
 | `-Status` lists files you did not edit | Line endings or encoding changed. Text files are compared with CRLF/CR normalized, but other edits (trailing whitespace, BOM changes) still count as local |
+| Want a different OpenCode version | Pass `-OpenCodeVersion 2.3.2` (Windows) or `--opencode-version 2.3.2` (Linux); `-Status`/`--status` shows the saved choice, tested versions and history. `COMPUTER_USE_NO_OPENCODE_PROMPT=1` suppresses prompts for scripts |
+| First run did not ask which OpenCode version to use | Non-interactive stdin skips the chooser, an existing `vendor\opencode` / `vendor/opencode` copy always wins over the chooser, and `COMPUTER_USE_NO_OPENCODE_PROMPT` disables it. Run in a terminal or pass the version flag |
+| OpenCode recommendation prompt does not appear again | A declined recommendation is remembered for that version; a later recommendation can ask again. Use the version flag to switch at any time |
 | `file_dialog` fills the box but the dialog stays open | Pass `window=<exact title>`; the tool prefers the default button (automation id 1) over the split-button drop-down, and reports the method it used |
 | `read_table` returns no rows | Pass `target=<list/grid element>` explicitly and raise `max_rows`; virtualized rows may need `scroll(target=..., amount=...)` first |
 | `scroll_into_view` cannot find a far row | Scroll the container with `scroll(target=..., amount=...)` until the row is exposed, then call `scroll_into_view`; some apps only materialize visible rows |
